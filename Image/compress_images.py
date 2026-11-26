@@ -2,6 +2,7 @@
 """递归压缩图片，保留目录结构和文件名主体，仅修改扩展名。Python 3.10+。
 
 安装依赖：python3 -m pip install Pillow
+读取 HEIC/HEIF 照片还需运行 python3 -m pip install pillow-heif
 用法：python3 Image/compress_images.py 输入目录 输出目录
 覆盖配置：python3 Image/compress_images.py 输入目录 输出目录 --format webp --max-edge 1600 --max-kb 300
 
@@ -28,7 +29,8 @@ except ImportError:
 
 
 # ---- 配置：按需修改，也可用命令行覆盖格式、分辨率和体积上限 ----
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
+HEIF_EXTENSIONS = {".heic", ".heif"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif"} | HEIF_EXTENSIONS
 TARGET_FORMAT = "jpeg"  # 支持 jpeg（或 jpg）、webp、png
 MAX_LONG_EDGE = 1200  # 像素；只缩小，不放大
 MAX_FILE_SIZE_KB = 240  # 1 KB = 1024 字节
@@ -78,7 +80,14 @@ def plan_outputs(
 
 
 def prepare_image(source: Path, output_format: str, max_edge: int) -> Image.Image:
+    if source.suffix.lower() in HEIF_EXTENSIONS:
+        try:
+            from pillow_heif import HeifImagePlugin  # noqa: F401  首次导入时向 Pillow 注册解码器
+        except ImportError as error:
+            raise OSError("读取 HEIC/HEIF 需要 pillow-heif，请运行 python3 -m pip install pillow-heif") from error
+
     with Image.open(source) as opened:
+        opened.seek(0)  # 多图 HEIF 打开时可能定位在主图。
         image = ImageOps.exif_transpose(opened)
         has_alpha = "A" in image.getbands() or "transparency" in image.info
         if output_format == "JPEG" and has_alpha:
@@ -223,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             data, size, quality = compress_image(source, output_format, args.max_edge, max_bytes)
             write_output(destination, output_root, data)
-        except (OSError, ValueError, Image.DecompressionBombError) as error:
+        except (OSError, ValueError, EOFError, Image.DecompressionBombError) as error:
             failed += 1
             print(f"[{index}/{len(jobs)}] 失败 {source.relative_to(input_root)}：{error}", file=sys.stderr, flush=True)
             continue
