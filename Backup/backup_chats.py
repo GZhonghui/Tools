@@ -1,28 +1,32 @@
 #!/usr/bin/env python3
 """备份用户发送的消息和助手面向用户的回复，每个会话导出一个 Markdown 文件。
 
-python scripts/backup_chats.py --dry-run          # 预览范围和体积，不写文件
-python scripts/backup_chats.py                    # 写入本仓库 chat/<当前用户>/{codex,cc}/
-python scripts/backup_chats.py --user cone-server # 多台机器使用不同目录标签
+下面的命令在脚本所在目录执行。
+python3 backup_chats.py --dry-run           # 预览范围和体积，不写文件
+python3 backup_chats.py                     # 使用默认备份路径
+python3 backup_chats.py --only antigravity  # 只备份 Antigravity CLI (agy)
+python3 backup_chats.py --only dsh          # 只备份 DeepSeek Harness
+python3 backup_chats.py --user cone-server  # 自定义整个目录标签，也可指定旧标签
 
 启动时输出脚本名和版本号。
-备份范围：扫描所配置的 Codex / Claude Code 本地会话目录，覆盖所有项目，
+备份范围：扫描 Codex、Claude Code、Antigravity CLI 和 dsh 的本地会话目录，覆盖所有项目，
 不会只备份当前项目，也不按启动目录或会话所属项目路径筛选。
-默认读取当前系统账户的会话；源目录可通过环境变量或 --codex-home / --claude-home 修改，
+默认读取当前系统账户的会话；源目录可通过对应的 --*-home 选项修改，
 --only 可限定其中一种工具。仅处理本地仍存在的记录，并按下述规则排除子代理等内容。
 
-默认备份路径：__file__ 所在目录/../chat/<当前用户名或 --user 标签>/{codex,cc}/。
-这里 __file__ 是本脚本文件，所在目录为 scripts/，因此 ../chat/ 就是仓库根目录的 chat/。
-默认位置不受启动目录影响；显式传入 --output 时可覆盖备份根目录，
-其中相对路径按启动时的工作目录解析，绝对路径按指定位置使用。
+默认备份路径为 __file__ 所在目录/../chat/<用户名>@<短主机名>/{codex,cc,antigravity,dsh}/。
+__file__ 指本脚本文件。短主机名取第一个点之前的部分，与 Bash 提示符一致。
+传入 --output ./chat 会改用启动命令时的当前目录下的 chat/，也可以用绝对路径指定备份根目录。
+旧版备份留在原目录，可用 --user 指定原标签继续写入。
 
-仅使用 Python 标准库。不调用模型、不执行 Git、不修改源记录。
+Python 3.14 起可用标准库 compression.zstd 读取 dsh 压缩日志；缺少该模块时使用系统 zstd 命令。
+不调用模型、不执行 Git、不修改源记录。
 排除工具调用/输出、思考过程、系统提示、注入的环境说明、子代理对话及附件数据。
 保留助手面向用户的进度消息和最终回复。兼容 Codex 新旧消息事件并去除镜像重复；
 不会因为两次真的发送了相同文字而删掉其中一次。源记录删除后仍保留已有备份。
 这是可阅读的对话归档，不能用于恢复 CLI 状态，正文中的密钥不会自动脱敏。
 
-记录位置与稳定性（2026-10-25 核实；本机 Codex CLI 0.164.0、Claude Code 2.1.280）：
+记录位置与稳定性（Codex CLI 0.164.0、Claude Code 2.1.280 于 2026-10-25 核实）：
 - Codex 的官方默认根目录为 ~/.codex，可通过 CODEX_HOME 改址，本脚本也支持
   --codex-home。本机完整会话在 sessions/YYYY/MM/DD/rollout-*.jsonl，日期对应
   会话创建日期；正常 resume 会追加原会话，不会因当天日期变化而另建文件。
@@ -32,23 +36,30 @@ python scripts/backup_chats.py --user cone-server # 多台机器使用不同目�
   长路径还会截断并附哈希；改项目位置或使用其他 worktree 会影响项目子目录。
   CLAUDE_CONFIG_DIR 可改变根目录（本脚本支持 --claude-home）；同时设置
   CLAUDE_CODE_PROJECT_DIR_NAME 可指定项目目录名，本脚本扫描 projects/ 下所有项目。
+- Codex 和 Claude Code 都按上述目录读取日志，共用同一目录的客户端也可能写入记录。
+- Antigravity CLI 读取 ~/.gemini/antigravity-cli/brain/<会话 ID>/.system_generated/logs/
+  下的 transcript_full.jsonl，只有精简日志时读取 transcript.jsonl。可用 --antigravity-home 改址。
+  仅导出含用户直接输入的会话，跳过由系统发起的后台子代理。
+- dsh 读取 ~/.dsh/sessions/<项目>/<会话 ID>/ 下的 session.jsonl 或 session.vN.jsonl，
+  包括 .zstd 压缩版本。每个会话取编号最高的日志，升级后继续写入同一个 Markdown。
+  DSH_HOME 或 --dsh-home 可改变根目录。
 - 这些是可依赖的当前默认约定，不是永不改变的存储接口。尤其 CC 官方明确说明
   JSONL 内部格式会随版本改变；Codex 的具体子目录/文件名在此按本机版本核对。
-  每次运行应使用相同的 Linux 用户、--user 标签和配置根目录；多台机器使用不同标签。
+  每次运行应使用相同的系统账户、备份标签和配置根目录。
   未持久化的会话没有可备份的本地文件（如 Codex --ephemeral、CC --no-session-persistence）。
 - 路径固定不代表日志永久保留：CC CLI 默认按 cleanupPeriodDays=30 清理旧会话，
   应在清理之前定期备份；已经导出的 Markdown 不会因源日志消失而被本脚本删除。
 
 重复运行时的 Git 差异：
-- 默认输出在仓库根目录的 chat/（scripts/ 的上一级），与运行时的当前目录无关；导出文件不写
-  “本次备份时间”，内容相同时不改写。因此没有新消息时，不会制造额外差异。
+- 每条消息使用源记录中的时间戳。重复运行时只更新内容发生变化的 Markdown 文件。
 - 在源日志正常追加且解析格式/配置不变时，新会话新增一个 .md；旧会话的新消息
   追加到同一个 .md 的末尾。因此通常看到新增文件，或已有文件新增若干行。
 - 本脚本每次从源日志重新生成快照，并非严格 append-only。正在生成的消息被补全、
   镜像事件补齐、源记录重写/截断、元数据修订或解析规则升级，都可能修改已有行。
   源路径改址/归档移动可能导出到新路径；旧副本保留，可能出现重复会话文件。
   分支/fork 会产生新会话，可能包含继承的旧消息。不能保证 diff 永远只有 + 行。
-- 先提交一次备份作为 Git 基线。git diff -- chat/ 只显示已跟踪文件的未暂存修改；
+- 如果用 Git 管理 chat/，可以先提交一次备份作为基线，再从 chat/ 的父目录检查差异。
+  git diff -- chat/ 只显示已跟踪文件的未暂存修改；
   新增且未跟踪的文件请用 git status --short -- chat/ 查看；暂存后看 git diff --cached。
   脚本不自动 git add/commit/push，也不会操作其他已暂存的改动。
 
@@ -57,24 +68,32 @@ https://learn.chatgpt.com/docs/config-file/environment-variables#core-locations
 https://learn.chatgpt.com/docs/app-server#api-overview
 https://code.claude.com/docs/en/sessions#where-transcripts-are-stored
 https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically
+https://antigravity.google/docs/hooks
+https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/session/session-persistence-jsonl
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import getpass
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import socket
+import subprocess
 import sys
 import tempfile
 
 
-SCRIPT_VERSION = "v0.1.0"
+SCRIPT_VERSION = "v0.2.0"
+TOOL_NAMES = {"codex": "Codex", "cc": "Claude Code", "antigravity": "Antigravity CLI", "dsh": "DeepSeek Harness (dsh)"}
+DSH_LOG = re.compile(r"session(?:\.v([1-9][0-9]*))?\.jsonl(?:\.zstd)?")
 
 DATA_URI = re.compile(r"data:[\w.+-]+/[\w.+-]+(?:;[^,\s\"'<>]*)?,[a-z0-9+/=_%~-]+", re.I)
 LONG_BASE64 = re.compile(r"(?<![\w+/=-])[a-zA-Z0-9+/_-]{1024,}={0,2}(?![\w+/=-])")
@@ -124,7 +143,37 @@ def walk_files(root: Path):
                 yield path
 
 
+def matching_dirs(root: Path, *parts: str):
+    """仅展开会话布局指定的目录层级。"""
+    if root.name == "life" or root.is_symlink() or not root.is_dir():
+        return
+    if not parts:
+        yield root
+        return
+    part, *rest = parts
+    for child in sorted(root.iterdir()) if part == "*" else (root / part,):
+        yield from matching_dirs(child, *rest)
+
+
 def candidates(root: Path, tool: str):
+    if tool == "antigravity":
+        for logs in matching_dirs(root / "brain", "*", ".system_generated", "logs"):
+            for name in ("transcript_full.jsonl", "transcript.jsonl"):
+                path = logs / name
+                if not path.is_symlink() and path.is_file() and path.stat().st_size:
+                    yield path
+                    break
+        return
+    if tool == "dsh":
+        for session in matching_dirs(root / "sessions", "*", "*"):
+            generations = []
+            for path in session.iterdir():
+                match = DSH_LOG.fullmatch(path.name)
+                if match and not path.is_symlink() and path.is_file():
+                    generations.append((int(match[1] or 0), path))
+            if generations:
+                yield max(generations)[1]
+        return
     for subdir in ("sessions", "archived_sessions") if tool == "codex" else ("projects",):
         for path in walk_files(root / subdir):
             if path.suffix != ".jsonl":
@@ -133,6 +182,16 @@ def candidates(root: Path, tool: str):
             if tool == "cc" and (len(path.relative_to(root / subdir).parts) != 2 or path.name.startswith("agent-")):
                 continue
             yield path
+
+
+def markdown_path(source: Path, tool: str):
+    if tool == "antigravity":
+        session = source.parents[2]  # brain/<id>/.system_generated/logs/transcript*.jsonl
+    elif tool == "dsh":
+        session = source.parent      # sessions/<project>/<id>/session[.vN].jsonl[.zstd]
+    else:
+        return source.with_suffix(".md")
+    return session.with_name(session.name + ".md")
 
 
 @dataclass
@@ -249,39 +308,126 @@ def claude_message(record, order):
     return Message(role, text, str(record.get("timestamp") or ""), order, "response", str(identity))
 
 
-def read_transcript(source: Path, tool: str):
+def antigravity_message(record, order):
+    text = record.get("content")
+    if not isinstance(text, str):
+        return None
+    origin, kind = record.get("source"), record.get("type")
+    if (origin, kind) == ("USER_EXPLICIT", "USER_INPUT"):
+        role = "user"
+        text = text.lstrip()
+        if text.startswith("<USER_REQUEST>"):
+            # agy 在结束标签之后附加工作区上下文和设置变更。
+            text = text.removeprefix("<USER_REQUEST>").rsplit("</USER_REQUEST>", 1)[0]
+    elif (origin, kind) == ("MODEL", "PLANNER_RESPONSE"):
+        role = "assistant"
+    else:
+        return None
+    text = clean_text(text)
+    if text:
+        step = record.get("step_index")
+        return Message(role, text, str(record.get("created_at") or ""), order, "response",
+                       str(step) if isinstance(step, int) else "")
+
+
+def dsh_message(record, order):
+    kind, data = record.get("type"), record.get("data")
+    if not isinstance(data, dict):
+        return None
+    if kind == "user/message":
+        origin = data.get("source")
+        if not isinstance(origin, dict) or origin.get("kind") != "user":
+            return None
+        role, body = "user", data
+    elif kind == "assistant/message" and isinstance(data.get("message"), dict):
+        role, body = "assistant", data["message"]
+    else:
+        return None
+    text = content_text(body.get("content"))
+    if not text:
+        return None
+    timestamp = ""
+    milliseconds = record.get("time")
+    if isinstance(milliseconds, int):
+        try:
+            when = datetime.fromtimestamp(milliseconds / 1000, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            pass  # 损坏的时间戳不影响消息正文。
+        else:
+            timestamp = when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return Message(role, text, timestamp, order, "response", str(body.get("id") or ""))
+
+
+def zstd_lines(stream):
+    try:
+        from compression import zstd
+    except ImportError:
+        try:
+            decoder = subprocess.Popen(["zstd", "-qdc"], stdin=stream, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL)
+        except FileNotFoundError as error:
+            raise ValueError("读取 .zstd 需要 Python 的 compression.zstd 模块或系统 zstd 命令") from error
+        with decoder, decoder.stdout:
+            yield from decoder.stdout
+            if decoder.wait():
+                raise ValueError("zstd 解压失败，文件可能损坏或尚未写完，请重试")
+    else:
+        try:
+            with zstd.open(stream, "rb") as decoded:
+                yield from decoded
+        except (EOFError, zstd.ZstdError) as error:
+            raise ValueError("zstd 解压失败，文件可能损坏或尚未写完，请重试") from error
+
+
+def log_lines(source: Path, transcript: Transcript):
     with source.open("rb") as stream:
-        transcript = Transcript(source.stem, os.fstat(stream.fileno()).st_size)
-        remaining, order, turn, got_meta = transcript.source_bytes, 0, "initial", False
+        remaining = transcript.source_bytes = os.fstat(stream.fileno()).st_size
+        if source.suffix == ".zstd":
+            yield from zstd_lines(stream)
+            if os.fstat(stream.fileno()).st_size != transcript.source_bytes:
+                raise ValueError("读取期间压缩日志大小发生变化，请重试")
+            return
         while remaining:
             raw = stream.readline(remaining)
             if not raw:
                 raise ValueError("读取期间源文件缩短，请重试")
             remaining -= len(raw)
-            order += 1
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeError as error:
-                if not remaining and not raw.endswith(b"\n"):
-                    transcript.partial_tail = True
-                    break
-                raise ValueError(f"第 {order} 行不是 UTF-8 文本") from error
-            if not text.strip():
+            yield raw
+
+
+def json_records(lines, transcript: Transcript):
+    for order, raw in enumerate(lines, 1):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeError as error:
+            if not raw.endswith(b"\n"):
+                transcript.partial_tail = True
                 continue
+            raise ValueError(f"第 {order} 行不是 UTF-8 文本") from error
+        if not text.strip():
+            continue
+        try:
+            record = json.loads(text)
+        except json.JSONDecodeError:
             try:
-                record = json.loads(text)
+                record = json.loads(text, strict=False)
+                transcript.normalized_lines += 1
             except json.JSONDecodeError:
-                try:
-                    record = json.loads(text, strict=False)
-                    transcript.normalized_lines += 1
-                except json.JSONDecodeError:
-                    if not remaining and not raw.endswith(b"\n"):
-                        transcript.partial_tail = True
-                        break
+                if raw.endswith(b"\n"):
                     transcript.bad_lines += 1
-                    continue
-            if not isinstance(record, dict):
+                else:
+                    transcript.partial_tail = True
                 continue
+        if isinstance(record, dict):
+            yield order, record
+
+
+def read_transcript(source: Path, tool: str):
+    transcript = Transcript(markdown_path(source, tool).stem, 0)
+    turn, got_meta = "initial", False
+    has_user_input = False
+    with closing(log_lines(source, transcript)) as lines:
+        for order, record in json_records(lines, transcript):
             if tool == "codex":
                 payload = record.get("payload", {})
                 if not isinstance(payload, dict):
@@ -303,20 +449,38 @@ def read_transcript(source: Path, tool: str):
                                 previous.turn = next_turn
                     turn = next_turn
                 message = codex_message(record, order, turn)
-            else:
+            elif tool == "cc":
                 transcript.session_id = str(record.get("sessionId") or transcript.session_id)
                 transcript.project = str(record.get("cwd") or transcript.project)
                 message = claude_message(record, order)
+            elif tool == "antigravity":
+                if record.get("source") == "USER_EXPLICIT" and record.get("type") == "USER_INPUT":
+                    has_user_input = True
+                message = antigravity_message(record, order)
+            elif tool == "dsh":
+                if record.get("type") == "session":
+                    if record.get("origin") == "subagent" or record.get("delegationDepth"):
+                        transcript.skipped_reason = "子代理会话"
+                        return transcript
+                    transcript.session_id = str(record.get("id") or transcript.session_id)
+                    transcript.project = str(record.get("cwd") or "")
+                    continue
+                message = dsh_message(record, order)
+            else:
+                raise ValueError(f"未知工具：{tool}")
             if message:
                 transcript.messages.append(message)
-        transcript.messages = merge_messages(transcript.messages)
-        if not transcript.messages:
-            transcript.skipped_reason = "没有用户可见消息"
-        return transcript
+    transcript.messages = merge_messages(transcript.messages)
+    if not transcript.messages:
+        transcript.skipped_reason = "没有用户可见消息"
+    elif tool == "antigravity" and not has_user_input:
+        # agy 也在 brain/ 下保存后台子代理，委派任务由系统消息发起。
+        transcript.skipped_reason = "没有用户直接输入的会话"
+    return transcript
 
 
 def render_markdown(transcript: Transcript, tool: str):
-    name = "Codex" if tool == "codex" else "Claude Code"
+    name = TOOL_NAMES[tool]
     lines = [f"# {name} 对话", "", f"会话：`{clean_text(transcript.session_id)}`", ""]
     if transcript.project:
         lines.extend([f"项目：`{clean_text(transcript.project)}`", ""])
@@ -370,35 +534,46 @@ def export_file(source: Path, target: Path, *, tool="codex", dry_run=False, max_
 def main(argv=None):
     print(f"{Path(__file__).name} {SCRIPT_VERSION}", flush=True)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--user", default=getpass.getuser(), help="备份目录标签；多台机器建议使用 用户名-主机名")
-    parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] / "chat", help="备份根目录，默认本仓库的 chat/")
+    default_label = f"{getpass.getuser()}@{socket.gethostname().split('.', 1)[0]}"
+    parser.add_argument("--user", default=default_label, help=f"备份目录标签，默认 {default_label}")
+    parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] / "chat",
+                        help="备份根目录，默认为 __file__ 所在目录/../chat/（%(default)s）。传入的相对路径按启动目录解析")
     parser.add_argument("--codex-home", type=Path, default=Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser())
     parser.add_argument("--claude-home", type=Path, default=Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser())
-    parser.add_argument("--only", choices=("codex", "cc"))
+    parser.add_argument("--antigravity-home", type=Path, default=Path("~/.gemini/antigravity-cli"),
+                        help="Antigravity CLI 数据目录，默认 ~/.gemini/antigravity-cli")
+    parser.add_argument("--dsh-home", type=Path, default=Path(os.environ.get("DSH_HOME") or "~/.dsh"),
+                        help="DeepSeek Harness 数据目录，默认使用 DSH_HOME 或 ~/.dsh")
+    parser.add_argument("--only", choices=TOOL_NAMES)
     parser.add_argument("--dry-run", action="store_true", help="解析、提取并统计，但不创建文件")
     parser.add_argument("--max-file-mib", type=int, default=50, help="单个 Markdown 文件上限，默认 50 MiB")
     parser.add_argument("--verbose", action="store_true", help="显示相对路径和消息数量，不显示聊天正文")
     args = parser.parse_args(argv)
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", args.user):
-        parser.error("--user 只能包含字母、数字、下划线、点、连字符，且以字母、数字或下划线开头")
+    label_part = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
+    if not re.fullmatch(rf"{label_part}(?:@{label_part})?", args.user):
+        parser.error("--user 需要单个标签或 用户名@主机名，各部分可使用字母、数字、下划线、点和连字符")
     if args.max_file_mib < 1:
         parser.error("--max-file-mib 必须大于 0")
     output = args.output.expanduser().absolute() / args.user
-    roots = {"codex": args.codex_home.expanduser().absolute(), "cc": args.claude_home.expanduser().absolute()}
+    homes = {"codex": args.codex_home, "cc": args.claude_home,
+             "antigravity": args.antigravity_home, "dsh": args.dsh_home}
+    roots = {tool: home.expanduser().absolute() for tool, home in homes.items()}
     try:
         check_destination(output)
     except ValueError as error:
         parser.error(str(error))
-    for root in roots.values():
-        if root.is_symlink() or "life" in root.resolve().parts or "life" in output.resolve().parts:
+    resolved_output = output.resolve()
+    selected = (args.only,) if args.only else roots
+    for tool, root in roots.items():
+        resolved_root = root.resolve()
+        if tool in selected and (root.is_symlink() or "life" in resolved_root.parts or "life" in resolved_output.parts):
             parser.error("不访问符号链接源目录或 life 目录")
-        if output.resolve().is_relative_to(root.resolve()):
+        if resolved_output.is_relative_to(resolved_root):
             parser.error("备份目录不能放在源目录中")
     print(f"{'预览' if args.dry_run else '备份'}目标：{output}", flush=True)
     errors = 0
-    for tool, root in roots.items():
-        if args.only and tool != args.only:
-            continue
+    for tool in selected:
+        root = roots[tool]
         files = changed = saved_size = messages = skipped = 0
         if not root.is_dir():
             print(f"{tool}: 源目录不存在，跳过：{root}")
@@ -406,8 +581,9 @@ def main(argv=None):
         try:
             for source in candidates(root, tool):
                 relative = source.relative_to(root)
+                relative_md = markdown_path(relative, tool)
                 try:
-                    result = export_file(source, (output / tool / relative).with_suffix(".md"), tool=tool,
+                    result = export_file(source, output / tool / relative_md, tool=tool,
                                          dry_run=args.dry_run, max_bytes=args.max_file_mib * 1024**2)
                     transcript = result.transcript
                     if transcript.bad_lines:
@@ -424,7 +600,7 @@ def main(argv=None):
                     saved_size += result.output_bytes
                     messages += len(transcript.messages)
                     if args.verbose:
-                        print(f"  {'更新' if result.changed else '相同'} {tool}/{relative.with_suffix('.md')}：{len(transcript.messages)} 条消息")
+                        print(f"  {'更新' if result.changed else '相同'} {tool}/{relative_md}：{len(transcript.messages)} 条消息")
                 except (OSError, ValueError, RecursionError) as error:
                     errors += 1
                     print(f"  错误：{tool}/{relative}: {error}", file=sys.stderr)
