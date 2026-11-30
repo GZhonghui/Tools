@@ -3,6 +3,8 @@
 // @namespace    local.rclone-webdav-m3u
 // @version      1.1.2
 // @description  从 rclone WebDAV 目录页面筛选音视频，递归扫描并导出可附带账号密码的 UTF-8 M3U8。
+// @author       GZhonghui
+// @homepageURL  https://github.com/GZhonghui/Tools
 // @include      /^https:\/\/dav\.[a-z0-9.-]+\.com(?::\d+)?\/.*$/
 // @grant        none
 // @run-at       document-end

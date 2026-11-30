@@ -3,6 +3,8 @@
 // @namespace    local.wikijs-edit-button
 // @version      1.0.0
 // @description  在 wiki.gzher.com 的页面右下角显示一个小巧的编辑按钮。
+// @author       GZhonghui
+// @homepageURL  https://github.com/GZhonghui/Tools
 // @match        https://wiki.gzher.com/*
 // @run-at       document-end
 // @grant        window.onurlchange

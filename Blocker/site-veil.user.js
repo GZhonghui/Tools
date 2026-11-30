@@ -3,6 +3,8 @@
 // @namespace    local.site-veil
 // @version      1.0.0
 // @description  在 X、Instagram、Bilibili、小红书和 Threads 留 10 秒看通知，再随机用一种效果慢慢遮住网页。
+// @author       GZhonghui
+// @homepageURL  https://github.com/GZhonghui/Tools
 // @match        *://*.x.com/*
 // @match        *://*.twitter.com/*
 // @match        *://*.instagram.com/*

@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Amazon 商品图下载
-// @namespace    https://github.com/GZhonghui/Draft
 // @version      0.1.1
 // @description  在 Amazon 商品页一键下载主图、各颜色主图和 A+ 详情图（原图分辨率），打包成一个 ZIP。无依赖、不联网到第三方。
 // @author       GZhonghui
+// @homepageURL  https://github.com/GZhonghui/Tools
 // @match        https://www.amazon.com/*
 // @match        https://www.amazon.co.jp/*
 // @match        https://www.amazon.co.uk/*
