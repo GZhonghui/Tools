@@ -1,0 +1,2407 @@
+// ==UserScript==
+// @name         Instagram 帖子与主页批量下载器
+// @namespace    local.instagram-downloader
+// @version      1.1.0
+// @description  在 Instagram 用户主页批量下载全部普通帖子，在帖子页面下载当前帖子；支持开关“包含视频”，统一命名为 用户名_帖子数字ID_01.ext
+// @author       GZhonghui
+// @homepageURL  https://github.com/GZhonghui/Tools
+// @match        https://www.instagram.com/*
+// @run-at       document-start
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
+// @connect      instagram.com
+// @connect      cdninstagram.com
+// @connect      fbcdn.net
+// @connect      *
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const PAGE_WINDOW = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+  // =========================
+  // 配置与常量
+  // =========================
+  const STORAGE_KEYS = {
+    includeVideos: 'ig_dl_include_videos',
+    pageDelayMs: 'ig_dl_page_delay_ms',
+    fileDelayMs: 'ig_dl_file_delay_ms',
+    minimized: 'ig_dl_minimized',
+  };
+
+  const DEFAULT_IG_APP_ID = '936619743392459';
+  const SHORTCODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+  const RESERVED_ROUTES = new Set([
+    'p', 'reel', 'reels', 'tv', 'stories', 'explore', 'direct', 'accounts',
+    'emails', 'about', 'developer', 'developers', 'legal', 'privacy', 'terms',
+    'session', 'challenge', 'consent', 'oauth', 'graphql', 'api', 'static',
+    'notifications', 'create', 'your_activity', 'call', 'fxcal', 'nametag',
+    'directory', 'lite', 'web', 'download', 'press', 'blog', 'jobs', 'help',
+    'support', 'ads', 'business', 'creators', 'channels', 'audio', 'locations',
+    'tags', 'popular', 'login', 'signup',
+  ]);
+
+  // 运行时捕获状态（被动嗅探页面请求，增强抗改版能力）
+  const runtimeState = {
+    igAppId: DEFAULT_IG_APP_ID,
+    mediaCacheByCode: new Map(),           // shortcode -> raw media object
+    mediaCacheByPk: new Map(),             // numeric pk -> raw media object
+    userIdByUsername: new Map(),           // lower(username) -> numeric user id
+    userPostCountByUsername: new Map(),    // lower(username) -> total post count
+    profileStreamByUsername: new Map(),    // lower(username) -> Map<pkOrCode, raw media object>
+    profileEndReachedByUsername: new Map(),// lower(username) -> boolean
+    gqlProfileReq: new Map(),              // lower(username) -> { url, headers, bodyParams, variables }
+    lastGqlTimelineTpl: null,              // 最近一次捕获到的通用主页 GraphQL 模板
+  };
+
+  // 防风控冷却参数（长批量任务阶段性休息）
+  const COOLDOWN_EVERY_POSTS = 25;
+  const COOLDOWN_EVERY_FILES = 50;
+  const COOLDOWN_BASE_MS = 5000;
+  const COOLDOWN_JITTER_MS = 3000;
+
+  // 下载任务控制状态
+  const taskState = {
+    running: false,
+    paused: false,
+    aborted: false,
+    mode: null, // 'post' | 'profile'
+    targetLabel: '',
+    progress: {
+      current: 0,
+      total: 0,   // 0 表示总数未知
+      unit: '帖', // '帖' | '文件'
+    },
+    stats: {
+      postsScanned: 0,
+      postsMatched: 0,
+      filesDownloaded: 0,
+      filesSkipped: 0,
+      filesFailed: 0,
+    },
+    statusText: '就绪',
+    detailText: '',
+  };
+
+  // =========================
+  // 持久化读写辅助
+  // =========================
+  function getStoredValue(key, defaultValue) {
+    try {
+      if (typeof GM_getValue === 'function') {
+        return GM_getValue(key, defaultValue);
+      }
+    } catch (_) {}
+    try {
+      const raw = localStorage.getItem(key);
+      return raw === null ? defaultValue : JSON.parse(raw);
+    } catch (_) {
+      return defaultValue;
+    }
+  }
+
+  function setStoredValue(key, value) {
+    try {
+      if (typeof GM_setValue === 'function') {
+        GM_setValue(key, value);
+        return;
+      }
+    } catch (_) {}
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch (_) {}
+  }
+
+  // =========================
+  // 通用工具函数
+  // =========================
+  function getCookie(name) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = document.cookie.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]*)`));
+    return match ? decodeURIComponent(match[1]) : '';
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function cancellableSleep(ms) {
+    const step = 150;
+    let remaining = ms;
+    while (remaining > 0) {
+      if (taskState.aborted) throw new AbortError();
+      const wait = Math.min(step, remaining);
+      await sleep(wait);
+      remaining -= wait;
+    }
+    while (taskState.paused && !taskState.aborted) {
+      await sleep(200);
+    }
+    if (taskState.aborted) throw new AbortError();
+  }
+
+  async function sleepWithCountdown(ms, labelPrefix, detailText = null) {
+    let remaining = ms;
+    while (remaining > 0) {
+      if (taskState.aborted) throw new AbortError();
+      while (taskState.paused && !taskState.aborted) {
+        await sleep(200);
+      }
+      if (taskState.aborted) throw new AbortError();
+      const sec = Math.ceil(remaining / 1000);
+      updateStatus(`${labelPrefix}（剩余 ${sec}s）`, detailText);
+      const chunk = Math.min(1000, remaining);
+      await cancellableSleep(chunk);
+      remaining -= chunk;
+    }
+  }
+
+  class AbortError extends Error {
+    constructor() {
+      super('用户已停止下载');
+      this.name = 'AbortError';
+    }
+  }
+
+  function sanitizeFilenamePart(str) {
+    return String(str || 'instagram')
+      .trim()
+      .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+      .replace(/\.+$/g, '') || 'instagram';
+  }
+
+  function normalizePk(val) {
+    if (val === null || val === undefined) return '';
+    const raw = String(val).trim();
+    const head = raw.split('_')[0];
+    return /^\d+$/.test(head) ? head : '';
+  }
+
+  /**
+   * Instagram shortcode -> 纯数字 media PK（使用 BigInt 避免 64 位精度丢失）
+   * 某些私密/分享链接会在 shortcode 末尾附加 28 位校验后缀，需要先截掉。
+   */
+  function shortcodeToMediaId(shortcode) {
+    if (!shortcode || typeof shortcode !== 'string') return '';
+    let code = shortcode.trim();
+    if (code.length > 28) {
+      code = code.slice(0, -28);
+    }
+    let id = 0n;
+    for (let i = 0; i < code.length; i++) {
+      const idx = SHORTCODE_ALPHABET.indexOf(code[i]);
+      if (idx === -1) return '';
+      id = id * 64n + BigInt(idx);
+    }
+    return id > 0n ? id.toString() : '';
+  }
+
+  /**
+   * 识别当前 Instagram 页面类型
+   * 返回：
+   *  - { type: 'post', shortcode, usernameHint }
+   *  - { type: 'profile', username }
+   *  - { type: 'other' }
+   */
+  function detectPageContext(pathname = location.pathname) {
+    const clean = (pathname || '/').replace(/\/+$/, '') || '/';
+    const parts = clean.split('/').filter(Boolean);
+
+    if (parts.length === 0) return { type: 'other' };
+
+    // 仅匹配普通帖子页面: /p/<shortcode>
+    if (parts.length === 2 && parts[0].toLowerCase() === 'p') {
+      const code = parts[1];
+      if (!RESERVED_ROUTES.has(code.toLowerCase()) && /^[A-Za-z0-9_-]{5,}$/.test(code)) {
+        return { type: 'post', shortcode: code, usernameHint: '' };
+      }
+      return { type: 'other' };
+    }
+
+    // 带用户名前缀的普通帖子路径: /<username>/p/<shortcode>
+    if (parts.length === 3 && parts[1].toLowerCase() === 'p') {
+      const userSeg = parts[0];
+      const code = parts[2];
+      if (
+        !RESERVED_ROUTES.has(userSeg.toLowerCase()) &&
+        !RESERVED_ROUTES.has(code.toLowerCase()) &&
+        /^[A-Za-z0-9_-]{5,}$/.test(code)
+      ) {
+        return { type: 'post', shortcode: code, usernameHint: userSeg };
+      }
+      return { type: 'other' };
+    }
+
+    // 仅匹配用户主页主标签（帖子列表页）: /<username>
+    const first = parts[0];
+    if (
+      parts.length === 1 &&
+      !RESERVED_ROUTES.has(first.toLowerCase()) &&
+      /^[A-Za-z0-9._]{1,30}$/.test(first)
+    ) {
+      return { type: 'profile', username: first };
+    }
+
+    return { type: 'other' };
+  }
+
+  function inferExtension(url, mediaType, contentType = '') {
+    try {
+      const pathname = new URL(url).pathname.toLowerCase();
+      if (pathname.endsWith('.mp4') || pathname.endsWith('.m4v')) return 'mp4';
+      if (pathname.endsWith('.mov')) return 'mov';
+      if (pathname.endsWith('.webp')) return 'webp';
+      if (pathname.endsWith('.png')) return 'png';
+      if (pathname.endsWith('.heic')) return 'heic';
+      if (pathname.endsWith('.jpg') || pathname.endsWith('.jpeg')) return 'jpg';
+    } catch (_) {}
+
+    const ct = (contentType || '').toLowerCase();
+    if (ct.includes('video/mp4')) return 'mp4';
+    if (ct.includes('image/webp')) return 'webp';
+    if (ct.includes('image/png')) return 'png';
+    if (ct.includes('image/heic')) return 'heic';
+    if (ct.includes('image/jpeg')) return 'jpg';
+
+    return mediaType === 'video' ? 'mp4' : 'jpg';
+  }
+
+  // =========================
+  // 媒体结构解析（兼容 v1 / XDT / 经典 GraphQL）
+  // =========================
+  function pickBestImageUrl(node) {
+    if (!node) return '';
+
+    // 1. v1 / XDT: image_versions2.candidates
+    const candidates = node?.image_versions2?.candidates;
+    if (Array.isArray(candidates) && candidates.length > 0) {
+      const origW = Number(node.original_width) || 0;
+      const origH = Number(node.original_height) || 0;
+      if (origW > 0 && origH > 0) {
+        const exact = candidates.find(
+          (c) => c && c.url && Number(c.width) === origW && Number(c.height) === origH
+        );
+        if (exact) return exact.url;
+      }
+      let best = null;
+      let bestArea = -1;
+      for (const c of candidates) {
+        if (!c || !c.url) continue;
+        const area = (Number(c.width) || 0) * (Number(c.height) || 0);
+        if (area > bestArea) {
+          bestArea = area;
+          best = c;
+        }
+      }
+      if (best?.url) return best.url;
+    }
+
+    // 2. 经典 GraphQL: display_resources / display_url
+    const resources = node?.display_resources;
+    if (Array.isArray(resources) && resources.length > 0) {
+      let best = null;
+      let bestArea = -1;
+      for (const r of resources) {
+        if (!r || !r.src) continue;
+        const area = (Number(r.config_width) || 0) * (Number(r.config_height) || 0);
+        if (area > bestArea) {
+          bestArea = area;
+          best = r;
+        }
+      }
+      if (best?.src) return best.src;
+    }
+
+    return node.display_url || node.thumbnail_src || '';
+  }
+
+  function pickBestVideoUrl(node) {
+    if (!node) return '';
+
+    // 1. v1 / XDT: video_versions
+    const versions = node?.video_versions;
+    if (Array.isArray(versions) && versions.length > 0) {
+      let best = null;
+      let bestArea = -1;
+      for (const v of versions) {
+        if (!v || !v.url) continue;
+        const area = (Number(v.width) || 0) * (Number(v.height) || 0);
+        if (area > bestArea) {
+          bestArea = area;
+          best = v;
+        }
+      }
+      if (best?.url) return best.url;
+    }
+
+    // 2. 经典 GraphQL: video_url
+    if (typeof node.video_url === 'string' && node.video_url) {
+      return node.video_url;
+    }
+
+    return '';
+  }
+
+  function isVideoNode(node) {
+    if (!node) return false;
+    if (node.media_type === 2) return true;
+    if (node.is_video === true) return true;
+    if (node.__typename === 'GraphVideo') return true;
+    if (Array.isArray(node.video_versions) && node.video_versions.length > 0) return true;
+    if (typeof node.video_url === 'string' && node.video_url.length > 0) return true;
+    return false;
+  }
+
+  function extractSingleMediaEntry(node, index) {
+    if (isVideoNode(node)) {
+      const videoUrl = pickBestVideoUrl(node);
+      if (videoUrl) {
+        return {
+          index,
+          type: 'video',
+          url: videoUrl,
+          ext: inferExtension(videoUrl, 'video'),
+        };
+      }
+      // 列表摘要有时只标明是视频但省略了 video_url / video_versions，标记待补查详情
+      return {
+        index,
+        type: 'video',
+        url: '',
+        ext: 'mp4',
+        missingUrl: true,
+      };
+    }
+    const imageUrl = pickBestImageUrl(node);
+    if (imageUrl) {
+      return {
+        index,
+        type: 'image',
+        url: imageUrl,
+        ext: inferExtension(imageUrl, 'image'),
+      };
+    }
+    return null;
+  }
+
+  /**
+   * 将任意格式的帖子对象统一解析为标准下载结构：
+   * { pk, shortcode, username, items: [{ index, type, url, ext }], needsDetail }
+   */
+  function extractPostMedia(rawPost, fallbackUsername = '') {
+    if (!rawPost || typeof rawPost !== 'object') return null;
+
+    const shortcode = rawPost.code || rawPost.shortcode || '';
+    const pk =
+      normalizePk(rawPost.pk) ||
+      normalizePk(rawPost.id) ||
+      (shortcode ? shortcodeToMediaId(shortcode) : '');
+
+    if (!pk) return null;
+
+    const username =
+      rawPost?.user?.username ||
+      rawPost?.owner?.username ||
+      fallbackUsername ||
+      'instagram';
+
+    const items = [];
+    let needsDetail = false;
+
+    const isCarousel =
+      rawPost.media_type === 8 ||
+      rawPost.__typename === 'GraphSidecar' ||
+      Number(rawPost.carousel_media_count) > 1;
+
+    // 情况 1: v1 / XDT 多图/混合轮播 carousel_media
+    if (Array.isArray(rawPost.carousel_media) && rawPost.carousel_media.length > 0) {
+      rawPost.carousel_media.forEach((child, idx) => {
+        const entry = extractSingleMediaEntry(child, idx + 1);
+        if (entry) items.push(entry);
+      });
+    }
+    // 情况 2: 经典 GraphQL 轮播 edge_sidecar_to_children
+    else if (
+      Array.isArray(rawPost?.edge_sidecar_to_children?.edges) &&
+      rawPost.edge_sidecar_to_children.edges.length > 0
+    ) {
+      rawPost.edge_sidecar_to_children.edges.forEach((edge, idx) => {
+        const entry = extractSingleMediaEntry(edge?.node, idx + 1);
+        if (entry) items.push(entry);
+      });
+    }
+    // 情况 3: 是轮播帖但列表接口未返回子项，标记需要补查单帖详情
+    else if (isCarousel) {
+      needsDetail = true;
+    }
+    // 情况 4: 单图或单视频
+    else {
+      const entry = extractSingleMediaEntry(rawPost, 1);
+      if (entry) items.push(entry);
+    }
+
+    if (items.some((it) => it.missingUrl)) {
+      needsDetail = true;
+    }
+
+    return { pk, shortcode, username, items, needsDetail };
+  }
+
+  function buildFilename(username, pk, index, ext) {
+    const safeUser = sanitizeFilenamePart(username);
+    const numStr = String(index).padStart(2, '0');
+    return `${safeUser}_${pk}_${numStr}.${ext}`;
+  }
+
+  // =========================
+  // 被动网络嗅探（缓存帖子数据 + 捕获活跃 GraphQL 参数）
+  // =========================
+  function mediaRichnessScore(obj) {
+    if (!obj || typeof obj !== 'object') return 0;
+    let score = 0;
+    if (obj?.user?.username || obj?.owner?.username) score += 2;
+    if (Array.isArray(obj.carousel_media) && obj.carousel_media.length > 0) score += 5;
+    if (Array.isArray(obj?.edge_sidecar_to_children?.edges) && obj.edge_sidecar_to_children.edges.length > 0) score += 5;
+    if (Array.isArray(obj.video_versions) && obj.video_versions.length > 0) score += 4;
+    if (obj.video_url) score += 4;
+    if (Array.isArray(obj?.image_versions2?.candidates) && obj.image_versions2.candidates.length > 0) score += 3;
+    if (obj.display_url) score += 2;
+    return score;
+  }
+
+  function cacheMediaObject(obj) {
+    const code = obj.code || obj.shortcode;
+    const pk = normalizePk(obj.pk) || normalizePk(obj.id) || (code ? shortcodeToMediaId(code) : '');
+    if (!code && !pk) return;
+
+    const newScore = mediaRichnessScore(obj);
+    if (newScore < 2) return;
+
+    if (code) {
+      const prev = runtimeState.mediaCacheByCode.get(code);
+      if (!prev || newScore >= mediaRichnessScore(prev)) {
+        runtimeState.mediaCacheByCode.set(code, obj);
+      }
+    }
+    if (pk) {
+      const prev = runtimeState.mediaCacheByPk.get(pk);
+      if (!prev || newScore >= mediaRichnessScore(prev)) {
+        runtimeState.mediaCacheByPk.set(pk, obj);
+      }
+    }
+  }
+
+  /**
+   * 兼容标准 JSON、for (;;); 防劫持前缀、以及 Meta Relay 多行 NDJSON 响应
+   */
+  function parseJsonChunks(text) {
+    if (!text || typeof text !== 'string') return [];
+    const cleaned = text.replace(/^\s*for\s*\(\s*;\s*;\s*\)\s*;\s*/, '').trim();
+    if (!cleaned) return [];
+    try {
+      return [JSON.parse(cleaned)];
+    } catch (_) {}
+
+    const chunks = [];
+    for (const line of cleaned.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) continue;
+      try {
+        chunks.push(JSON.parse(trimmed));
+      } catch (_) {}
+    }
+    return chunks;
+  }
+
+  function recordProfileStreamNode(username, node) {
+    if (!username || !node || typeof node !== 'object') return;
+    const lower = username.toLowerCase();
+    const key = normalizePk(node.pk || node.id) || node.code || node.shortcode;
+    if (!key) return;
+    let map = runtimeState.profileStreamByUsername.get(lower);
+    if (!map) {
+      map = new Map();
+      runtimeState.profileStreamByUsername.set(lower, map);
+    }
+    const prev = map.get(key);
+    if (!prev || mediaRichnessScore(node) >= mediaRichnessScore(prev)) {
+      map.set(key, node);
+    }
+  }
+
+  function captureTimelineConnection(conn, reqMeta = null) {
+    if (!conn || !Array.isArray(conn.edges)) return;
+
+    let parsedVars = null;
+    let uname = '';
+    if (reqMeta?.bodyParams) {
+      try {
+        const rawVars = reqMeta.bodyParams.get('variables');
+        if (rawVars) {
+          parsedVars = JSON.parse(rawVars);
+          uname = parsedVars?.username || parsedVars?.data?.username || '';
+        }
+      } catch (_) {}
+    }
+
+    if (!uname) {
+      for (const edge of conn.edges) {
+        const u = edge?.node?.user?.username || edge?.node?.owner?.username;
+        if (u) {
+          uname = u;
+          break;
+        }
+      }
+    }
+
+    if (!uname) {
+      const ctx = detectPageContext();
+      if (ctx.type === 'profile') uname = ctx.username;
+    }
+
+    const lower = uname ? uname.toLowerCase() : '';
+    for (const edge of conn.edges) {
+      if (edge?.node) {
+        cacheMediaObject(edge.node);
+        if (lower) recordProfileStreamNode(lower, edge.node);
+      }
+    }
+
+    if (lower && conn.page_info && conn.page_info.has_next_page === false) {
+      runtimeState.profileEndReachedByUsername.set(lower, true);
+    }
+
+    if (reqMeta?.bodyParams && parsedVars) {
+      const tpl = {
+        url: reqMeta.url,
+        headers: reqMeta.headers || {},
+        bodyParams: new URLSearchParams(reqMeta.bodyParams.toString()),
+        variables: parsedVars,
+        hasAfterParam: Object.prototype.hasOwnProperty.call(parsedVars, 'after'),
+      };
+      if (lower) {
+        const prev = runtimeState.gqlProfileReq.get(lower);
+        // 优先保留带 after 参数的分页查询模板（如 PolarisProfilePostsTabContentQuery_connection）
+        if (!prev || (tpl.hasAfterParam && !prev.hasAfterParam) || Boolean(parsedVars.after)) {
+          runtimeState.gqlProfileReq.set(lower, tpl);
+        }
+      }
+      if (typeof parsedVars.username === 'string' && parsedVars.username) {
+        if (!runtimeState.lastGqlTimelineTpl || tpl.hasAfterParam || Boolean(parsedVars.after)) {
+          runtimeState.lastGqlTimelineTpl = tpl;
+        }
+      }
+    }
+  }
+
+  function ingestJsonPayload(root, reqMeta = null) {
+    if (!root || typeof root !== 'object') return;
+
+    // 优先检查顶层主页 GraphQL timeline 连接
+    try {
+      const topTimeline = root?.data?.xdt_api__v1__feed__user_timeline_graphql_connection;
+      if (topTimeline) {
+        captureTimelineConnection(topTimeline, reqMeta);
+      }
+    } catch (_) {}
+
+    // 有界广度优先扫描，提取媒体对象、用户 ID、总帖数与嵌套 timeline 连接
+    const queue = [root];
+    const visited = new Set();
+    let scannedNodes = 0;
+    const MAX_SCAN = 3500;
+
+    while (queue.length > 0 && scannedNodes < MAX_SCAN) {
+      const cur = queue.shift();
+      if (!cur || typeof cur !== 'object' || visited.has(cur)) continue;
+      visited.add(cur);
+      scannedNodes++;
+
+      if (Array.isArray(cur)) {
+        for (let i = 0; i < cur.length; i++) {
+          if (cur[i] && typeof cur[i] === 'object') queue.push(cur[i]);
+        }
+        continue;
+      }
+
+      // 捕获嵌套在 SSR / Relay defer 块中的主页 timeline
+      if (cur.xdt_api__v1__feed__user_timeline_graphql_connection) {
+        try {
+          captureTimelineConnection(cur.xdt_api__v1__feed__user_timeline_graphql_connection, reqMeta);
+        } catch (_) {}
+      }
+
+      // 检测用户信息
+      if (
+        typeof cur.username === 'string' &&
+        cur.username &&
+        (cur.pk || cur.id) &&
+        ('follower_count' in cur ||
+          'edge_followed_by' in cur ||
+          'biography' in cur ||
+          'profile_pic_url' in cur ||
+          'media_count' in cur)
+      ) {
+        const uid = normalizePk(cur.pk || cur.id);
+        const lowerUname = cur.username.toLowerCase();
+        if (uid) {
+          runtimeState.userIdByUsername.set(lowerUname, uid);
+        }
+        const postCount =
+          typeof cur?.edge_owner_to_timeline_media?.count === 'number'
+            ? cur.edge_owner_to_timeline_media.count
+            : typeof cur.media_count === 'number'
+              ? cur.media_count
+              : null;
+        if (postCount !== null && postCount >= 0) {
+          runtimeState.userPostCountByUsername.set(lowerUname, postCount);
+        }
+        if (Array.isArray(cur?.edge_owner_to_timeline_media?.edges)) {
+          for (const edge of cur.edge_owner_to_timeline_media.edges) {
+            if (edge?.node) {
+              cacheMediaObject(edge.node);
+              recordProfileStreamNode(lowerUname, edge.node);
+            }
+          }
+        }
+      }
+
+      // 检测帖子对象
+      if (
+        (typeof cur.code === 'string' || typeof cur.shortcode === 'string') &&
+        (cur.image_versions2 || cur.carousel_media || cur.video_versions || cur.display_url || cur.edge_sidecar_to_children)
+      ) {
+        cacheMediaObject(cur);
+      }
+
+      for (const key of Object.keys(cur)) {
+        const val = cur[key];
+        if (val && typeof val === 'object') {
+          queue.push(val);
+        }
+      }
+    }
+  }
+
+  function isGraphqlUrl(url) {
+    return typeof url === 'string' && (url.includes('/graphql/query') || url.includes('/api/graphql'));
+  }
+
+  function isSniffableUrl(url) {
+    return typeof url === 'string' && (url.includes('/api/v1/') || isGraphqlUrl(url));
+  }
+
+  function parseGraphqlReqMeta(url, headers, body) {
+    if (!isGraphqlUrl(url)) return null;
+    try {
+      let bodyParams = null;
+      if (typeof body === 'string') {
+        bodyParams = new URLSearchParams(body);
+      } else if (body instanceof URLSearchParams) {
+        bodyParams = new URLSearchParams(body.toString());
+      } else if (typeof FormData !== 'undefined' && body instanceof FormData) {
+        bodyParams = new URLSearchParams();
+        body.forEach((v, k) => {
+          if (typeof v === 'string') bodyParams.append(k, v);
+        });
+      }
+      if (!bodyParams || !bodyParams.get('doc_id')) return null;
+      return { url, headers, bodyParams };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function normalizeHeadersObj(rawHeaders) {
+    const out = {};
+    if (!rawHeaders) return out;
+    try {
+      if (rawHeaders instanceof Headers) {
+        rawHeaders.forEach((v, k) => {
+          out[k.toLowerCase()] = v;
+        });
+      } else if (Array.isArray(rawHeaders)) {
+        for (const [k, v] of rawHeaders) {
+          if (k) out[String(k).toLowerCase()] = String(v);
+        }
+      } else if (typeof rawHeaders === 'object') {
+        for (const [k, v] of Object.entries(rawHeaders)) {
+          out[k.toLowerCase()] = String(v);
+        }
+      }
+    } catch (_) {}
+    if (out['x-ig-app-id']) {
+      runtimeState.igAppId = out['x-ig-app-id'];
+    }
+    return out;
+  }
+
+  function installNetworkSniffer() {
+    // Hook fetch
+    try {
+      const origFetch = PAGE_WINDOW.fetch;
+      if (typeof origFetch === 'function' && !origFetch.__igDlPatched) {
+        const wrappedFetch = function (input, init) {
+          const url = typeof input === 'string' ? input : input?.url || '';
+          const headers = normalizeHeadersObj(init?.headers || (input instanceof Request ? input.headers : null));
+          const reqMeta = parseGraphqlReqMeta(url, headers, init?.body);
+
+          const promise = origFetch.apply(this, arguments);
+          if (isSniffableUrl(url)) {
+            promise
+              .then((res) => {
+                if (!res || !res.ok) return;
+                res
+                  .clone()
+                  .text()
+                  .then((text) => {
+                    for (const chunk of parseJsonChunks(text)) {
+                      ingestJsonPayload(chunk, reqMeta);
+                    }
+                  })
+                  .catch(() => {});
+              })
+              .catch(() => {});
+          }
+          return promise;
+        };
+        wrappedFetch.__igDlPatched = true;
+        PAGE_WINDOW.fetch = wrappedFetch;
+      }
+    } catch (_) {}
+
+    // Hook XMLHttpRequest
+    try {
+      const XHR = PAGE_WINDOW.XMLHttpRequest;
+      if (XHR && XHR.prototype && !XHR.prototype.__igDlPatched) {
+        const origOpen = XHR.prototype.open;
+        const origSetHeader = XHR.prototype.setRequestHeader;
+        const origSend = XHR.prototype.send;
+
+        XHR.prototype.open = function (method, url) {
+          this.__igDlUrl = typeof url === 'string' ? url : String(url || '');
+          this.__igDlHeaders = {};
+          return origOpen.apply(this, arguments);
+        };
+
+        XHR.prototype.setRequestHeader = function (name, value) {
+          try {
+            if (this.__igDlHeaders && name) {
+              const lower = String(name).toLowerCase();
+              this.__igDlHeaders[lower] = String(value);
+              if (lower === 'x-ig-app-id' && value) {
+                runtimeState.igAppId = String(value);
+              }
+            }
+          } catch (_) {}
+          return origSetHeader.apply(this, arguments);
+        };
+
+        XHR.prototype.send = function (body) {
+          const url = this.__igDlUrl || '';
+          if (isSniffableUrl(url)) {
+            const reqMeta = parseGraphqlReqMeta(url, this.__igDlHeaders || {}, body);
+            this.addEventListener('load', function () {
+              try {
+                if (this.status >= 200 && this.status < 300 && typeof this.responseText === 'string') {
+                  for (const chunk of parseJsonChunks(this.responseText)) {
+                    ingestJsonPayload(chunk, reqMeta);
+                  }
+                }
+              } catch (_) {}
+            });
+          }
+          return origSend.apply(this, arguments);
+        };
+
+        XHR.prototype.__igDlPatched = true;
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * 扫描页面内嵌的 <script type="application/json">（SSR 数据兜底）
+   */
+  function scanEmbeddedPageScripts(keyword = '', doc = document) {
+    const scripts = doc.querySelectorAll('script[type="application/json"]');
+    for (const s of scripts) {
+      const txt = s.textContent;
+      if (!txt) continue;
+      if (keyword) {
+        if (!txt.includes(keyword)) continue;
+      } else if (
+        !txt.includes('xdt_api__v1__') &&
+        !txt.includes('image_versions2') &&
+        !txt.includes('edge_owner_to_timeline_media') &&
+        !txt.includes('media_count')
+      ) {
+        continue;
+      }
+      for (const chunk of parseJsonChunks(txt)) {
+        ingestJsonPayload(chunk);
+      }
+    }
+  }
+
+  // =========================
+  // Instagram API 请求层
+  // =========================
+  function buildIgHeaders(extra = {}) {
+    const headers = {
+      'Accept': 'application/json, text/plain, */*',
+      'X-IG-App-ID': runtimeState.igAppId || DEFAULT_IG_APP_ID,
+      'X-Requested-With': 'XMLHttpRequest',
+      ...extra,
+    };
+    const csrf = getCookie('csrftoken');
+    if (csrf) {
+      headers['X-CSRFToken'] = csrf;
+    }
+    return headers;
+  }
+
+  async function igFetchJson(url, options = {}, retryCount = 0) {
+    if (taskState.aborted) throw new AbortError();
+
+    const res = await fetch(url, {
+      credentials: 'include',
+      ...options,
+      headers: buildIgHeaders(options.headers || {}),
+    });
+
+    if (res.status === 429) {
+      if (retryCount >= 3) {
+        throw new Error('触发 Instagram 频率限制 (HTTP 429)，请稍后再试或调大翻页间隔');
+      }
+      const waitSec = 15 * (retryCount + 1);
+      await sleepWithCountdown(
+        waitSec * 1000,
+        `触发限流 (429)，自动重试 ${retryCount + 1}/3`
+      );
+      return igFetchJson(url, options, retryCount + 1);
+    }
+
+    if (res.status >= 500 && retryCount < 2) {
+      const waitSec = 5 * (retryCount + 1);
+      await sleepWithCountdown(
+        waitSec * 1000,
+        `服务器临时错误 (${res.status})，稍后重试`
+      );
+      return igFetchJson(url, options, retryCount + 1);
+    }
+
+    const text = await res.text();
+    if (!res.ok) {
+      const shortPath = String(url).split('?')[0];
+      throw new Error(`HTTP ${res.status} (${shortPath})`);
+    }
+
+    const chunks = parseJsonChunks(text);
+    if (chunks.length === 0) {
+      throw new Error('接口返回非 JSON 内容（可能需要重新登录或账号受限）');
+    }
+
+    for (const c of chunks) {
+      if (c?.require_login) {
+        throw new Error('需要登录 Instagram 后才能获取数据');
+      }
+    }
+
+    // 多段 NDJSON 时优先返回包含 data / items 的主块
+    const primary =
+      chunks.find((c) => c?.data?.xdt_api__v1__feed__user_timeline_graphql_connection) ||
+      chunks.find((c) => c?.data || c?.items) ||
+      chunks[0];
+    return primary;
+  }
+
+  /**
+   * 兜底：直接拉取帖子 HTML 页面并提取 SSR 内嵌 JSON
+   */
+  async function fetchPostFromHtmlSsr(shortcode) {
+    const res = await fetch(`/p/${encodeURIComponent(shortcode)}/`, {
+      credentials: 'include',
+      headers: { Accept: 'text/html,application/xhtml+xml' },
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} (/p/${shortcode}/)`);
+    }
+    const html = await res.text();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    scanEmbeddedPageScripts(shortcode, doc);
+    return (
+      runtimeState.mediaCacheByCode.get(shortcode) ||
+      runtimeState.mediaCacheByPk.get(shortcodeToMediaId(shortcode)) ||
+      null
+    );
+  }
+
+  /**
+   * 最终 DOM 兜底（仅当当前打开的正是该帖子页且所有接口/SSR 都未命中时使用）
+   */
+  function extractCurrentPostFromDom(shortcode, usernameHint = '') {
+    const ctx = detectPageContext();
+    if (ctx.type !== 'post' || ctx.shortcode !== shortcode) return null;
+
+    const pk = shortcodeToMediaId(shortcode);
+    if (!pk) return null;
+
+    const article =
+      document.querySelector('div[role="dialog"] article') ||
+      document.querySelector('main article') ||
+      document.querySelector('article');
+    if (!article) return null;
+
+    let username = usernameHint || '';
+    if (!username) {
+      const headerLink = article.querySelector('header a[href^="/"]');
+      const href = headerLink?.getAttribute('href') || '';
+      const seg = href.split('/').filter(Boolean)[0] || '';
+      if (seg && !RESERVED_ROUTES.has(seg.toLowerCase())) username = seg;
+    }
+
+    const items = [];
+    const seenUrls = new Set();
+
+    const pickLargestSrcset = (img) => {
+      const srcset = img.getAttribute('srcset') || '';
+      let bestUrl = img.currentSrc || img.src || '';
+      let bestW = 0;
+      for (const part of srcset.split(',')) {
+        const m = part.trim().match(/^(\S+)\s+(\d+)w$/);
+        if (m) {
+          const w = parseInt(m[2], 10);
+          if (w > bestW) {
+            bestW = w;
+            bestUrl = m[1];
+          }
+        }
+      }
+      return bestUrl;
+    };
+
+    const imgs = article.querySelectorAll('img');
+    for (const img of imgs) {
+      if (img.closest('header')) continue;
+      const w = img.naturalWidth || img.width || 0;
+      if (w > 0 && w < 200) continue;
+      const url = pickLargestSrcset(img);
+      if (!url || url.startsWith('data:') || seenUrls.has(url)) continue;
+      seenUrls.add(url);
+      items.push({
+        index: items.length + 1,
+        type: 'image',
+        url,
+        ext: inferExtension(url, 'image'),
+      });
+    }
+
+    return items.length > 0
+      ? { pk, shortcode, username: username || 'instagram', items, needsDetail: false }
+      : null;
+  }
+
+  /**
+   * 获取单个帖子的标准媒体结构（多重兜底）
+   */
+  async function fetchSinglePost(shortcode, usernameHint = '') {
+    const mediaId = shortcodeToMediaId(shortcode);
+
+    // 策略 1: 优先命中被动嗅探缓存（零额外请求）
+    const cached =
+      runtimeState.mediaCacheByCode.get(shortcode) ||
+      (mediaId ? runtimeState.mediaCacheByPk.get(mediaId) : null);
+    if (cached) {
+      const parsed = extractPostMedia(cached, usernameHint);
+      if (parsed && parsed.items.length > 0 && !parsed.needsDetail) return parsed;
+    }
+
+    // 策略 2: 扫描当前页面 SSR 内嵌 JSON（零额外请求）
+    scanEmbeddedPageScripts(shortcode);
+    const afterScan =
+      runtimeState.mediaCacheByCode.get(shortcode) ||
+      (mediaId ? runtimeState.mediaCacheByPk.get(mediaId) : null);
+    if (afterScan) {
+      const parsed = extractPostMedia(afterScan, usernameHint);
+      if (parsed && parsed.items.length > 0 && !parsed.needsDetail) return parsed;
+    }
+
+    // 策略 3: 直接请求 /api/v1/media/{mediaId}/info/
+    if (mediaId) {
+      try {
+        const json = await igFetchJson(`/api/v1/media/${mediaId}/info/`);
+        const item = json?.items?.[0];
+        if (item) {
+          cacheMediaObject(item);
+          const parsed = extractPostMedia(item, usernameHint);
+          if (parsed && parsed.items.length > 0 && !parsed.needsDetail) return parsed;
+        }
+      } catch (err) {
+        if (err instanceof AbortError) throw err;
+        console.warn('[IG-DL] /api/v1/media/info 失败，尝试兜底:', err.message);
+      }
+    }
+
+    // 策略 4: 经典 ?__a=1&__d=dis 兜底
+    try {
+      const json = await igFetchJson(`/p/${encodeURIComponent(shortcode)}/?__a=1&__d=dis`);
+      const item = json?.items?.[0] || json?.graphql?.shortcode_media;
+      if (item) {
+        cacheMediaObject(item);
+        const parsed = extractPostMedia(item, usernameHint);
+        if (parsed && parsed.items.length > 0 && !parsed.needsDetail) return parsed;
+      }
+    } catch (err) {
+      if (err instanceof AbortError) throw err;
+    }
+
+    // 策略 5: 拉取帖子页面 HTML 解析 SSR 内嵌 JSON（不依赖 /api/v1/）
+    try {
+      const htmlObj = await fetchPostFromHtmlSsr(shortcode);
+      if (htmlObj) {
+        const parsed = extractPostMedia(htmlObj, usernameHint);
+        if (parsed && parsed.items.length > 0 && !parsed.needsDetail) return parsed;
+      }
+    } catch (err) {
+      if (err instanceof AbortError) throw err;
+      console.warn('[IG-DL] 帖子 HTML SSR 兜底失败:', err.message);
+    }
+
+    // 策略 6: 当前正处于该帖子页时的 DOM 兜底
+    const domParsed = extractCurrentPostFromDom(shortcode, usernameHint);
+    if (domParsed && domParsed.items.length > 0) {
+      return domParsed;
+    }
+
+    throw new Error('无法获取该帖子的媒体数据（请确认已登录且对该帖子有访问权限）');
+  }
+
+  function parsePostCountFromProfileDom() {
+    try {
+      const header = document.querySelector('main header') || document.querySelector('header');
+      if (!header) return 0;
+      const text = header.innerText || '';
+      // 匹配 "1,234 posts" / "1,234 帖子" / "1,234 貼文" / "投稿1,234件" 等常见格式
+      const patterns = [
+        /([\d,.\s]+)\s*(?:posts?|帖子|貼文|条帖子|則貼文)/i,
+        /(?:投稿|帖子|貼文)\s*([\d,.\s]+)/i,
+      ];
+      for (const re of patterns) {
+        const m = text.match(re);
+        if (m) {
+          const digits = m[1].replace(/[^\d]/g, '');
+          const n = parseInt(digits, 10);
+          if (Number.isFinite(n) && n > 0) return n;
+        }
+      }
+    } catch (_) {}
+    return 0;
+  }
+
+  async function fetchUserProfileMeta(username) {
+    const lower = username.toLowerCase();
+
+    // 先扫描页面 SSR 脚本，避免多余请求
+    scanEmbeddedPageScripts();
+
+    let uid = runtimeState.userIdByUsername.get(lower) || '';
+    let postCount = runtimeState.userPostCountByUsername.has(lower)
+      ? runtimeState.userPostCountByUsername.get(lower)
+      : 0;
+
+    if (!uid || !runtimeState.userPostCountByUsername.has(lower)) {
+      try {
+        const json = await igFetchJson(
+          `/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`
+        );
+        const user = json?.data?.user;
+        const fetchedUid = normalizePk(user?.id || user?.pk);
+        if (fetchedUid) {
+          uid = fetchedUid;
+          runtimeState.userIdByUsername.set(lower, uid);
+        }
+        const fetchedCount =
+          typeof user?.edge_owner_to_timeline_media?.count === 'number'
+            ? user.edge_owner_to_timeline_media.count
+            : typeof user?.media_count === 'number'
+              ? user.media_count
+              : null;
+        if (fetchedCount !== null && fetchedCount >= 0) {
+          postCount = fetchedCount;
+          runtimeState.userPostCountByUsername.set(lower, postCount);
+        }
+      } catch (err) {
+        if (err instanceof AbortError) throw err;
+        console.warn('[IG-DL] web_profile_info 获取失败，尝试从页面提取:', err.message);
+      }
+    }
+
+    if (!postCount) {
+      postCount = parsePostCountFromProfileDom();
+    }
+
+    return { userId: uid, postCount };
+  }
+
+  async function resolveUserId(username) {
+    const { userId } = await fetchUserProfileMeta(username);
+    if (!userId) {
+      throw new Error(`找不到用户 @${username} 的 ID`);
+    }
+    return userId;
+  }
+
+  function getCapturedGqlTemplate(username) {
+    const lower = username.toLowerCase();
+    return runtimeState.gqlProfileReq.get(lower) || runtimeState.lastGqlTimelineTpl || null;
+  }
+
+  function collectProfileDomPostShortcodes(username) {
+    const out = [];
+    const seen = new Set();
+    const lowerUser = username.toLowerCase();
+    const scope = document.querySelector('main') || document;
+    const links = scope.querySelectorAll('a[href*="/p/"]');
+
+    for (const a of links) {
+      const href = a.getAttribute('href') || '';
+      const clean = href.split('?')[0].replace(/\/+$/, '');
+      const parts = clean.split('/').filter(Boolean);
+      let code = '';
+      if (parts.length === 2 && parts[0].toLowerCase() === 'p') {
+        code = parts[1];
+      } else if (
+        parts.length === 3 &&
+        parts[0].toLowerCase() === lowerUser &&
+        parts[1].toLowerCase() === 'p'
+      ) {
+        code = parts[2];
+      }
+      if (code && /^[A-Za-z0-9_-]{5,}$/.test(code) && !seen.has(code)) {
+        seen.add(code);
+        out.push(code);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 异步生成器：分页拉取用户的所有帖子
+   * 策略顺序：
+   *  1. 若已捕获页面实时 GraphQL 模板 -> 直接走 GraphQL 分页
+   *  2. /api/v1/feed/user/{username}/username/?count=33
+   *  3. /api/v1/feed/user/{userId}/?count=33
+   *  4. 永不 404 终极兜底：页面平滑自动滚动 + 实时嗅探 GraphQL/SSR + DOM 链接收集
+   */
+  async function* iterateUserPosts(username, pageDelayMs) {
+    const lowerUser = username.toLowerCase();
+    scanEmbeddedPageScripts();
+
+    let strategy = getCapturedGqlTemplate(username) ? 'captured_gql' : 'v1_username';
+    let userId = '';
+    let maxId = '';
+    let gqlCursor = '';
+    const seenGqlCursors = new Set();
+    let pageNum = 0;
+
+    while (true) {
+      if (taskState.aborted) throw new AbortError();
+      while (taskState.paused && !taskState.aborted) {
+        await sleep(200);
+      }
+      if (taskState.aborted) throw new AbortError();
+
+      // --- 策略 1/3: 复用页面自身发出的 GraphQL 主页查询 ---
+      if (strategy === 'captured_gql') {
+        pageNum++;
+        updateStatus(`正在获取 @${username} 第 ${pageNum} 页帖子列表 (GraphQL)...`);
+        try {
+          const tpl = getCapturedGqlTemplate(username);
+          if (!tpl) {
+            strategy = 'dom_autoscroll';
+            pageNum = 0;
+            continue;
+          }
+          const params = new URLSearchParams(tpl.bodyParams.toString());
+          const nextVars = {
+            ...tpl.variables,
+            username,
+            after: gqlCursor || null,
+            before: null,
+            first: 12,
+          };
+          params.set('variables', JSON.stringify(nextVars));
+
+          const headers = {
+            'Content-Type': 'application/x-www-form-urlencoded',
+          };
+          for (const k of ['x-fb-friendly-name', 'x-fb-lsd', 'x-asbd-id', 'x-bloks-version-id']) {
+            if (tpl.headers[k]) headers[k] = tpl.headers[k];
+          }
+
+          const json = await igFetchJson(tpl.url || '/graphql/query', {
+            method: 'POST',
+            headers,
+            body: params.toString(),
+          });
+
+          const conn = json?.data?.xdt_api__v1__feed__user_timeline_graphql_connection;
+          if (!conn || !Array.isArray(conn.edges)) {
+            throw new Error('GraphQL 未返回有效的帖子列表');
+          }
+          for (const edge of conn.edges) {
+            if (edge?.node) {
+              cacheMediaObject(edge.node);
+              yield edge.node;
+            }
+          }
+          const pageInfo = conn.page_info;
+          if (!pageInfo?.has_next_page || !pageInfo?.end_cursor) {
+            return;
+          }
+          const nextCursor = String(pageInfo.end_cursor);
+          if (nextCursor === gqlCursor || seenGqlCursors.has(nextCursor)) {
+            console.warn('[IG-DL] GraphQL 游标未推进，无缝切换至页面自动滚动模式');
+            strategy = 'dom_autoscroll';
+            pageNum = 0;
+            continue;
+          }
+          seenGqlCursors.add(nextCursor);
+          gqlCursor = nextCursor;
+        } catch (err) {
+          if (err instanceof AbortError) throw err;
+          if (pageNum <= 2) {
+            console.warn('[IG-DL] GraphQL 模板失败，无缝切换至页面自动滚动模式:', err.message);
+            strategy = 'dom_autoscroll';
+            pageNum = 0;
+            continue;
+          }
+          throw err;
+        }
+      }
+      // --- 策略 2: /api/v1/feed/user/{username}/username/ ---
+      else if (strategy === 'v1_username') {
+        pageNum++;
+        updateStatus(`正在获取 @${username} 第 ${pageNum} 页帖子列表...`);
+        try {
+          const qs = new URLSearchParams({ count: '33' });
+          if (maxId) qs.set('max_id', maxId);
+          const json = await igFetchJson(
+            `/api/v1/feed/user/${encodeURIComponent(username)}/username/?${qs.toString()}`
+          );
+          const items = Array.isArray(json?.items) ? json.items : [];
+          for (const item of items) {
+            cacheMediaObject(item);
+            yield item;
+          }
+          if (!json?.more_available || !json?.next_max_id) {
+            return;
+          }
+          maxId = String(json.next_max_id);
+        } catch (err) {
+          if (err instanceof AbortError) throw err;
+          if (pageNum === 1) {
+            console.warn('[IG-DL] v1_username 接口失败，切换至 v1_userid:', err.message);
+            strategy = 'v1_userid';
+            pageNum = 0;
+            continue;
+          }
+          throw err;
+        }
+      }
+      // --- 策略 3: /api/v1/feed/user/{userId}/ ---
+      else if (strategy === 'v1_userid') {
+        pageNum++;
+        updateStatus(`正在获取 @${username} 第 ${pageNum} 页帖子列表...`);
+        try {
+          if (!userId) {
+            userId = await resolveUserId(username);
+          }
+          const qs = new URLSearchParams({ count: '33' });
+          if (maxId) qs.set('max_id', maxId);
+          const json = await igFetchJson(`/api/v1/feed/user/${encodeURIComponent(userId)}/?${qs.toString()}`);
+          const items = Array.isArray(json?.items) ? json.items : [];
+          for (const item of items) {
+            cacheMediaObject(item);
+            yield item;
+          }
+          if (!json?.more_available || !json?.next_max_id) {
+            return;
+          }
+          maxId = String(json.next_max_id);
+        } catch (err) {
+          if (err instanceof AbortError) throw err;
+          if (pageNum === 1) {
+            console.warn('[IG-DL] v1_userid 接口失败，切换至页面自动滚动模式:', err.message);
+            strategy = getCapturedGqlTemplate(username) ? 'captured_gql' : 'dom_autoscroll';
+            pageNum = 0;
+            continue;
+          }
+          throw err;
+        }
+      }
+      // --- 策略 4: 页面自动滚动 + 实时嗅探 GraphQL/SSR + DOM 链接收集（免疫 API 404）---
+      else if (strategy === 'dom_autoscroll') {
+        const yieldedKeys = new Set();
+        let stagnantRounds = 0;
+        let lastScrollHeight = 0;
+
+        while (true) {
+          if (taskState.aborted) throw new AbortError();
+          while (taskState.paused && !taskState.aborted) {
+            await sleep(200);
+          }
+          if (taskState.aborted) throw new AbortError();
+
+          let foundInRound = 0;
+
+          // 4a. 优先消费嗅探到的该用户 GraphQL / SSR 完整帖子流
+          const streamMap = runtimeState.profileStreamByUsername.get(lowerUser);
+          if (streamMap) {
+            for (const node of streamMap.values()) {
+              const code = node.code || node.shortcode || '';
+              const pk = normalizePk(node.pk || node.id) || (code ? shortcodeToMediaId(code) : '');
+              const dedupeKey = pk || code;
+              if (!dedupeKey || yieldedKeys.has(dedupeKey)) continue;
+              yieldedKeys.add(dedupeKey);
+              if (code) yieldedKeys.add(`code:${code}`);
+              foundInRound++;
+              yield node;
+            }
+          }
+
+          // 4b. 补充扫描当前 DOM 中的普通帖子链接 (/p/<shortcode>/)
+          const domCodes = collectProfileDomPostShortcodes(username);
+          for (const code of domCodes) {
+            const pk = shortcodeToMediaId(code);
+            if ((pk && yieldedKeys.has(pk)) || yieldedKeys.has(`code:${code}`)) continue;
+            yieldedKeys.add(`code:${code}`);
+            if (pk) yieldedKeys.add(pk);
+            foundInRound++;
+
+            const cachedObj =
+              runtimeState.mediaCacheByCode.get(code) ||
+              (pk ? runtimeState.mediaCacheByPk.get(pk) : null);
+            if (cachedObj) {
+              yield cachedObj;
+            } else {
+              yield {
+                code,
+                pk,
+                user: { username },
+                __fromDomOnly: true,
+              };
+            }
+          }
+
+          const curScrollHeight = document.documentElement.scrollHeight;
+          const heightGrew = curScrollHeight > lastScrollHeight + 20;
+          lastScrollHeight = curScrollHeight;
+
+          if (foundInRound > 0 || heightGrew) {
+            stagnantRounds = 0;
+          } else {
+            stagnantRounds++;
+          }
+
+          const endReachedByGql = runtimeState.profileEndReachedByUsername.get(lowerUser) === true;
+          const nonScrollablePage = curScrollHeight <= window.innerHeight + 120;
+
+          if (
+            (endReachedByGql && foundInRound === 0 && stagnantRounds >= 2) ||
+            (nonScrollablePage && foundInRound === 0 && stagnantRounds >= 2) ||
+            stagnantRounds >= 6
+          ) {
+            return;
+          }
+
+          // 平滑向下滚动，触发 Instagram 官方前端自动加载下一页
+          const gridLinks = document.querySelectorAll('main a[href*="/p/"], main a[href*="/reel/"]');
+          if (gridLinks.length > 0) {
+            try {
+              gridLinks[gridLinks.length - 1].scrollIntoView({ behavior: 'smooth', block: 'end' });
+            } catch (_) {}
+          }
+          window.scrollBy({
+            top: Math.max(500, Math.floor(window.innerHeight * 0.9)),
+            behavior: 'smooth',
+          });
+
+          const jitter = Math.floor(Math.random() * 500);
+          const scrollWait = Math.max(1200, pageDelayMs) + jitter;
+          updateStatus(
+            `正在滚动页面加载更多帖子...（第 ${stagnantRounds + 1} 轮等待）`,
+            `已发现帖子 ${taskState.stats.postsScanned} 条`
+          );
+          await cancellableSleep(scrollWait);
+        }
+      }
+
+      // 翻页防风控延迟（附带随机抖动）
+      const jitter = Math.floor(Math.random() * 500);
+      const waitMs = Math.max(500, pageDelayMs) + jitter;
+      updateStatus(`等待翻页防风控间隔 (${(waitMs / 1000).toFixed(1)}s)...`);
+      await cancellableSleep(waitMs);
+    }
+  }
+
+  // =========================
+  // 文件下载层（GM_xmlhttpRequest Blob -> 精确自定义文件名）
+  // =========================
+  function fetchMediaBlob(url) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        reject(new Error('当前环境缺少 GM_xmlhttpRequest 权限'));
+        return;
+      }
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url,
+        responseType: 'blob',
+        headers: {
+          Referer: 'https://www.instagram.com/',
+        },
+        onload: (res) => {
+          if (res.status >= 200 && res.status < 300 && res.response) {
+            const headersStr = res.responseHeaders || '';
+            const ctMatch = headersStr.match(/content-type:\s*([^\r\n;]+)/i);
+            resolve({
+              blob: res.response,
+              contentType: ctMatch ? ctMatch[1].trim() : res.response.type || '',
+            });
+          } else {
+            reject(new Error(`媒体下载失败 (HTTP ${res.status})`));
+          }
+        },
+        onerror: () => reject(new Error('媒体下载网络错误')),
+        ontimeout: () => reject(new Error('媒体下载超时')),
+      });
+    });
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    // 延迟释放 ObjectURL，确保浏览器已接管下载任务
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
+  }
+
+  async function downloadMediaFile(mediaItem, username, pk, retryCount = 0) {
+    if (taskState.aborted) throw new AbortError();
+    if (!mediaItem.url) {
+      throw new Error('缺少媒体直链');
+    }
+    try {
+      const { blob, contentType } = await fetchMediaBlob(mediaItem.url);
+      const ext = inferExtension(mediaItem.url, mediaItem.type, contentType);
+      const filename = buildFilename(username, pk, mediaItem.index, ext);
+      triggerBlobDownload(blob, filename);
+      return filename;
+    } catch (err) {
+      if (err instanceof AbortError) throw err;
+      if (retryCount < 2) {
+        await cancellableSleep(1500 * (retryCount + 1));
+        return downloadMediaFile(mediaItem, username, pk, retryCount + 1);
+      }
+      throw err;
+    }
+  }
+
+  // =========================
+  // 下载主流程：单帖子 & 用户主页批量
+  // =========================
+  function resetTaskState(mode, targetLabel) {
+    taskState.running = true;
+    taskState.paused = false;
+    taskState.aborted = false;
+    taskState.mode = mode;
+    taskState.targetLabel = targetLabel;
+    taskState.progress = {
+      current: 0,
+      total: 0,
+      unit: mode === 'post' ? '文件' : '帖',
+    };
+    taskState.stats = {
+      postsScanned: 0,
+      postsMatched: 0,
+      filesDownloaded: 0,
+      filesSkipped: 0,
+      filesFailed: 0,
+    };
+    taskState.statusText = '准备开始...';
+    taskState.detailText = '';
+    renderPanel();
+  }
+
+  function updateStatus(statusText, detailText = null) {
+    taskState.statusText = statusText;
+    if (detailText !== null) {
+      taskState.detailText = detailText;
+    }
+    renderPanel();
+  }
+
+  async function downloadPostItems(post, includeVideos, fileDelayMs, trackFileProgress = false) {
+    const targetItems = includeVideos
+      ? post.items
+      : post.items.filter((it) => it.type !== 'video');
+
+    const skippedCount = post.items.length - targetItems.length;
+    taskState.stats.filesSkipped += skippedCount;
+
+    if (trackFileProgress) {
+      taskState.progress.current = 0;
+      taskState.progress.total = targetItems.length;
+      taskState.progress.unit = '文件';
+      renderPanel();
+    }
+
+    if (targetItems.length === 0) {
+      return { downloaded: 0, skipped: skippedCount, failed: 0 };
+    }
+
+    let downloaded = 0;
+    let failed = 0;
+    for (const item of targetItems) {
+      if (taskState.aborted) throw new AbortError();
+      while (taskState.paused && !taskState.aborted) {
+        await sleep(200);
+      }
+      if (taskState.aborted) throw new AbortError();
+
+      const previewName = buildFilename(post.username, post.pk, item.index, item.ext);
+      updateStatus(`正在下载: ${previewName}`, `帖子 ID: ${post.pk}`);
+      try {
+        await downloadMediaFile(item, post.username, post.pk);
+        downloaded++;
+        taskState.stats.filesDownloaded++;
+      } catch (err) {
+        if (err instanceof AbortError) throw err;
+        failed++;
+        taskState.stats.filesFailed++;
+        console.error(`[IG-DL] 下载失败 (${previewName}):`, err);
+      }
+      if (trackFileProgress) {
+        taskState.progress.current = downloaded + failed;
+      }
+      renderPanel();
+      if (fileDelayMs > 0) {
+        const jitter = Math.floor(Math.random() * 250);
+        await cancellableSleep(fileDelayMs + jitter);
+      }
+    }
+    return { downloaded, skipped: skippedCount, failed };
+  }
+
+  async function runSinglePostDownload(shortcode, usernameHint) {
+    if (taskState.running) return;
+    const includeVideos = Boolean(getStoredValue(STORAGE_KEYS.includeVideos, true));
+    const fileDelayMs = Number(getStoredValue(STORAGE_KEYS.fileDelayMs, 450)) || 450;
+
+    resetTaskState('post', shortcode);
+    try {
+      updateStatus('正在解析当前帖子信息...');
+      const post = await fetchSinglePost(shortcode, usernameHint);
+      taskState.stats.postsScanned = 1;
+
+      if (!post.items.length) {
+        updateStatus('未找到可下载的媒体文件');
+        return;
+      }
+
+      const res = await downloadPostItems(post, includeVideos, fileDelayMs, true);
+      if (res.downloaded === 0 && res.skipped > 0 && !includeVideos) {
+        updateStatus('该帖子仅包含视频，请勾选“包含视频”后再下载');
+      } else if (res.failed > 0) {
+        updateStatus(`完成（成功 ${res.downloaded}，失败 ${res.failed}）`);
+      } else {
+        updateStatus(`下载完成，共 ${res.downloaded} 个文件`, `示例前缀: ${sanitizeFilenamePart(post.username)}_${post.pk}_01`);
+      }
+    } catch (err) {
+      if (err instanceof AbortError) {
+        updateStatus('已停止下载');
+      } else {
+        console.error('[IG-DL] 单帖下载出错:', err);
+        updateStatus(`出错: ${err.message || err}`);
+      }
+    } finally {
+      taskState.running = false;
+      taskState.paused = false;
+      renderPanel();
+    }
+  }
+
+  async function runProfileBatchDownload(username, maxPostsLimit) {
+    if (taskState.running) return;
+    const includeVideos = Boolean(getStoredValue(STORAGE_KEYS.includeVideos, true));
+    const pageDelayMs = Math.max(500, Number(getStoredValue(STORAGE_KEYS.pageDelayMs, 1500)) || 1500);
+    const fileDelayMs = Math.max(200, Number(getStoredValue(STORAGE_KEYS.fileDelayMs, 450)) || 450);
+
+    resetTaskState('profile', `@${username}`);
+    const seenPostPks = new Set(); // 去重（防止置顶帖或翻页重叠重复下载）
+    let postsSinceCooldown = 0;
+    let filesSinceCooldown = 0;
+
+    try {
+      // 先获取用户总帖子数，用于进度条和 xxx/xxxx 展示
+      updateStatus(`正在获取 @${username} 的帖子总数...`);
+      let profileTotalPosts = 0;
+      try {
+        const meta = await fetchUserProfileMeta(username);
+        profileTotalPosts = meta.postCount || 0;
+      } catch (metaErr) {
+        if (metaErr instanceof AbortError) throw metaErr;
+        console.warn('[IG-DL] 获取总帖子数失败，将按动态计数显示进度:', metaErr.message);
+      }
+
+      const targetTotal =
+        maxPostsLimit > 0
+          ? profileTotalPosts > 0
+            ? Math.min(profileTotalPosts, maxPostsLimit)
+            : maxPostsLimit
+          : profileTotalPosts;
+
+      taskState.progress.current = 0;
+      taskState.progress.total = targetTotal;
+      taskState.progress.unit = '帖';
+      renderPanel();
+
+      for await (const rawItem of iterateUserPosts(username, pageDelayMs)) {
+        if (taskState.aborted) throw new AbortError();
+
+        const post = rawItem?.__fromDomOnly
+          ? {
+              pk: rawItem.pk || shortcodeToMediaId(rawItem.code),
+              shortcode: rawItem.code,
+              username,
+              items: [],
+              needsDetail: true,
+            }
+          : extractPostMedia(rawItem, username);
+        if (!post || !post.pk) continue;
+        if (seenPostPks.has(post.pk)) continue;
+        seenPostPks.add(post.pk);
+
+        // 限制最大帖子数（如果用户填写了上限）
+        if (maxPostsLimit > 0 && taskState.stats.postsScanned >= maxPostsLimit) {
+          break;
+        }
+
+        taskState.stats.postsScanned++;
+        taskState.progress.current = taskState.stats.postsScanned;
+        if (taskState.progress.total > 0 && taskState.progress.current > taskState.progress.total) {
+          taskState.progress.total = taskState.progress.current;
+        }
+        renderPanel();
+
+        // 仅下载普通帖子，跳过 Reels (clips)
+        if (rawItem?.product_type === 'clips') {
+          taskState.stats.filesSkipped++;
+          renderPanel();
+          continue;
+        }
+
+        // 如果列表接口里的轮播子项或视频直链不完整，按需补查单帖详情
+        const onlyMissingSkippedVideo =
+          !includeVideos &&
+          post.items.length > 0 &&
+          post.items.every((it) => it.type === 'video' && it.missingUrl);
+
+        if ((post.needsDetail || post.items.length === 0) && !onlyMissingSkippedVideo && post.shortcode) {
+          try {
+            updateStatus(`正在补查帖子详情: ${post.shortcode}`, `帖子 ID: ${post.pk}`);
+            const detailed = await fetchSinglePost(post.shortcode, username);
+            if (detailed && detailed.items.length > 0) {
+              post.items = detailed.items;
+              post.username = detailed.username || post.username;
+            }
+            await cancellableSleep(450);
+          } catch (detailErr) {
+            if (detailErr instanceof AbortError) throw detailErr;
+            console.warn(`[IG-DL] 补查帖子 ${post.shortcode} 详情失败:`, detailErr.message);
+          }
+        }
+
+        let downloadedInPost = 0;
+        if (post.items.length > 0) {
+          taskState.stats.postsMatched++;
+          const postRes = await downloadPostItems(post, includeVideos, fileDelayMs, false);
+          downloadedInPost = postRes.downloaded;
+        }
+
+        postsSinceCooldown++;
+        filesSinceCooldown += downloadedInPost;
+        renderPanel();
+
+        // 达到上限后不再做多余冷却等待
+        if (maxPostsLimit > 0 && taskState.stats.postsScanned >= maxPostsLimit) {
+          break;
+        }
+
+        // 长任务阶段性防风控冷却：每处理 25 条帖子或每下载 50 个文件自动休息 5~8 秒
+        if (postsSinceCooldown >= COOLDOWN_EVERY_POSTS || filesSinceCooldown >= COOLDOWN_EVERY_FILES) {
+          const coolMs = COOLDOWN_BASE_MS + Math.floor(Math.random() * COOLDOWN_JITTER_MS);
+          postsSinceCooldown = 0;
+          filesSinceCooldown = 0;
+          await sleepWithCountdown(
+            coolMs,
+            '防风控阶段冷却中',
+            `已处理 ${taskState.stats.postsScanned} 帖 / 已下 ${taskState.stats.filesDownloaded} 文件`
+          );
+        } else if (downloadedInPost > 0) {
+          // 帖子之间短暂缓冲，避免连续触发下载
+          await cancellableSleep(250 + Math.floor(Math.random() * 250));
+        }
+      }
+
+      // 正常跑完所有帖子时对齐总数为实际数量，使进度条走到 100%
+      if (taskState.stats.postsScanned > 0) {
+        taskState.progress.current = taskState.stats.postsScanned;
+        taskState.progress.total = taskState.stats.postsScanned;
+      }
+
+      const { postsScanned, filesDownloaded, filesSkipped, filesFailed } = taskState.stats;
+      updateStatus(
+        `批量下载完成！帖子 ${postsScanned} 条，文件 ${filesDownloaded} 个`,
+        filesSkipped > 0 || filesFailed > 0
+          ? `跳过 ${filesSkipped} 个（未含视频），失败 ${filesFailed} 个`
+          : `全部成功`
+      );
+    } catch (err) {
+      if (err instanceof AbortError) {
+        updateStatus(
+          `已手动停止（已下载 ${taskState.stats.filesDownloaded} 个文件）`
+        );
+      } else {
+        console.error('[IG-DL] 批量下载出错:', err);
+        updateStatus(`出错: ${err.message || err}`);
+      }
+    } finally {
+      taskState.running = false;
+      taskState.paused = false;
+      renderPanel();
+    }
+  }
+
+  // =========================
+  // 悬浮 UI（Shadow DOM 隔离样式）
+  // =========================
+  let uiHost = null;
+  let shadowRoot = null;
+  let currentContext = { type: 'other' };
+  let lastUrl = location.href;
+
+  function ensureUiMounted() {
+    if (!document.body) return;
+    if (uiHost) {
+      if (!uiHost.isConnected) {
+        document.body.appendChild(uiHost);
+      }
+      return;
+    }
+
+    uiHost = document.createElement('div');
+    uiHost.id = 'ig-dl-shadow-host';
+    uiHost.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483647;';
+    shadowRoot = uiHost.attachShadow({ mode: 'open' });
+
+    shadowRoot.innerHTML = `
+      <style>
+        :host {
+          all: initial;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        }
+        * {
+          box-sizing: border-box;
+        }
+        .hidden {
+          display: none !important;
+        }
+        .pill-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 9px 14px;
+          border-radius: 999px;
+          border: 1px solid rgba(255, 255, 255, 0.16);
+          background: rgba(24, 24, 27, 0.92);
+          color: #f4f4f5;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+          backdrop-filter: blur(10px);
+          transition: transform 0.12s ease, background 0.15s ease;
+        }
+        .pill-btn:hover {
+          background: rgba(39, 39, 42, 0.96);
+          transform: translateY(-1px);
+        }
+        .card {
+          width: 286px;
+          border-radius: 14px;
+          border: 1px solid rgba(255, 255, 255, 0.14);
+          background: rgba(22, 22, 26, 0.94);
+          color: #f4f4f5;
+          box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+          backdrop-filter: blur(12px);
+          overflow: hidden;
+          font-size: 13px;
+          line-height: 1.45;
+        }
+        .header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 10px 12px;
+          border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .title-wrap {
+          display: flex;
+          align-items: center;
+          gap: 7px;
+          min-width: 0;
+        }
+        .badge {
+          flex-shrink: 0;
+          font-size: 11px;
+          font-weight: 600;
+          padding: 2px 7px;
+          border-radius: 999px;
+          background: rgba(0, 149, 246, 0.22);
+          color: #60b8ff;
+        }
+        .badge.post {
+          background: rgba(168, 85, 247, 0.22);
+          color: #d8b4fe;
+        }
+        .target-name {
+          font-weight: 600;
+          color: #fafafa;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .icon-btn {
+          background: transparent;
+          border: none;
+          color: #a1a1aa;
+          cursor: pointer;
+          font-size: 15px;
+          line-height: 1;
+          padding: 4px 6px;
+          border-radius: 6px;
+        }
+        .icon-btn:hover {
+          background: rgba(255, 255, 255, 0.08);
+          color: #fff;
+        }
+        .body {
+          padding: 12px;
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        }
+        .checkbox-label {
+          display: inline-flex;
+          align-items: center;
+          gap: 7px;
+          cursor: pointer;
+          user-select: none;
+          color: #e4e4e7;
+          font-size: 13px;
+        }
+        .checkbox-label input {
+          width: 15px;
+          height: 15px;
+          accent-color: #0095f6;
+          cursor: pointer;
+          margin: 0;
+        }
+        .naming-hint {
+          font-size: 11px;
+          color: #a1a1aa;
+          background: rgba(255, 255, 255, 0.04);
+          border-radius: 7px;
+          padding: 5px 8px;
+          word-break: break-all;
+        }
+        .options-grid {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 8px;
+        }
+        .field {
+          display: flex;
+          flex-direction: column;
+          gap: 3px;
+        }
+        .field label {
+          font-size: 11px;
+          color: #a1a1aa;
+        }
+        .field input {
+          width: 100%;
+          padding: 5px 7px;
+          border-radius: 7px;
+          border: 1px solid rgba(255, 255, 255, 0.14);
+          background: rgba(255, 255, 255, 0.06);
+          color: #f4f4f5;
+          font-size: 12px;
+          outline: none;
+        }
+        .field input:focus {
+          border-color: #0095f6;
+        }
+        .btn {
+          width: 100%;
+          padding: 9px 12px;
+          border: none;
+          border-radius: 9px;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: opacity 0.15s ease, background 0.15s ease;
+        }
+        .btn:disabled {
+          opacity: 0.5;
+          cursor: not-allowed;
+        }
+        .btn-primary {
+          background: #0095f6;
+          color: #fff;
+        }
+        .btn-primary:hover:not(:disabled) {
+          background: #1877f2;
+        }
+        .btn-secondary {
+          background: rgba(255, 255, 255, 0.12);
+          color: #f4f4f5;
+        }
+        .btn-secondary:hover:not(:disabled) {
+          background: rgba(255, 255, 255, 0.18);
+        }
+        .btn-danger {
+          background: rgba(239, 68, 68, 0.85);
+          color: #fff;
+        }
+        .btn-danger:hover:not(:disabled) {
+          background: rgba(220, 38, 38, 0.95);
+        }
+        .ctrl-row {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 8px;
+        }
+        .status-box {
+          padding: 8px 9px;
+          border-radius: 8px;
+          background: rgba(255, 255, 255, 0.05);
+          font-size: 12px;
+          color: #e4e4e7;
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+        }
+        .status-main {
+          word-break: break-word;
+        }
+        .status-sub {
+          font-size: 11px;
+          color: #a1a1aa;
+          word-break: break-word;
+        }
+        .progress-wrap {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          margin-bottom: 2px;
+        }
+        .progress-meta {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          font-size: 11px;
+          font-weight: 600;
+          color: #e4e4e7;
+        }
+        .progress-track {
+          width: 100%;
+          height: 6px;
+          border-radius: 999px;
+          background: rgba(255, 255, 255, 0.12);
+          overflow: hidden;
+        }
+        .progress-fill {
+          height: 100%;
+          width: 0%;
+          border-radius: 999px;
+          background: linear-gradient(90deg, #0095f6, #38bdf8);
+          transition: width 0.25s ease;
+        }
+        .progress-fill.indeterminate {
+          width: 35% !important;
+          animation: igDlSlide 1.2s ease-in-out infinite;
+        }
+        @keyframes igDlSlide {
+          0% { transform: translateX(-100%); }
+          100% { transform: translateX(320%); }
+        }
+        .stats-bar {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+          font-size: 11px;
+          color: #cbd5e1;
+          padding-top: 2px;
+          border-top: 1px solid rgba(255, 255, 255, 0.07);
+        }
+      </style>
+
+      <button id="pillBtn" class="pill-btn hidden" title="展开下载面板">⬇ IG 下载</button>
+
+      <div id="card" class="card hidden">
+        <div class="header">
+          <div class="title-wrap">
+            <span id="modeBadge" class="badge">用户主页</span>
+            <span id="targetName" class="target-name"></span>
+          </div>
+          <button id="minBtn" class="icon-btn" title="收起">—</button>
+        </div>
+
+        <div class="body">
+          <div class="row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="includeVideosChk" />
+              <span>包含视频</span>
+            </label>
+          </div>
+
+          <div id="profileOptions" class="options-grid hidden">
+            <div class="field">
+              <label for="maxPostsInput">最多帖子数 (留空=全部)</label>
+              <input type="number" id="maxPostsInput" min="1" placeholder="全部" />
+            </div>
+            <div class="field">
+              <label for="pageDelayInput">翻页间隔 (ms)</label>
+              <input type="number" id="pageDelayInput" min="500" step="100" />
+            </div>
+          </div>
+
+          <div id="namingHint" class="naming-hint">命名：用户名_帖子ID_01.jpg</div>
+
+          <button id="actionBtn" class="btn btn-primary">下载</button>
+
+          <div id="runningControls" class="ctrl-row hidden">
+            <button id="pauseBtn" class="btn btn-secondary">暂停</button>
+            <button id="stopBtn" class="btn btn-danger">停止</button>
+          </div>
+
+          <div id="statusBox" class="status-box hidden">
+            <div id="progressWrap" class="progress-wrap hidden">
+              <div class="progress-meta">
+                <span id="progressLabel">进度</span>
+                <span id="progressCounter">0 / 0</span>
+              </div>
+              <div class="progress-track">
+                <div id="progressFill" class="progress-fill"></div>
+              </div>
+            </div>
+            <div id="statusMain" class="status-main"></div>
+            <div id="statusSub" class="status-sub hidden"></div>
+            <div id="statsBar" class="stats-bar hidden"></div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // 初始化表单持久化状态
+    const includeChk = shadowRoot.getElementById('includeVideosChk');
+    includeChk.checked = Boolean(getStoredValue(STORAGE_KEYS.includeVideos, true));
+    includeChk.addEventListener('change', () => {
+      setStoredValue(STORAGE_KEYS.includeVideos, includeChk.checked);
+    });
+
+    const pageDelayInput = shadowRoot.getElementById('pageDelayInput');
+    pageDelayInput.value = String(getStoredValue(STORAGE_KEYS.pageDelayMs, 1500));
+    pageDelayInput.addEventListener('change', () => {
+      const val = Math.max(500, Number(pageDelayInput.value) || 1500);
+      pageDelayInput.value = String(val);
+      setStoredValue(STORAGE_KEYS.pageDelayMs, val);
+    });
+
+    shadowRoot.getElementById('minBtn').addEventListener('click', () => {
+      setStoredValue(STORAGE_KEYS.minimized, true);
+      renderPanel();
+    });
+
+    shadowRoot.getElementById('pillBtn').addEventListener('click', () => {
+      setStoredValue(STORAGE_KEYS.minimized, false);
+      renderPanel();
+    });
+
+    shadowRoot.getElementById('actionBtn').addEventListener('click', () => {
+      if (taskState.running) return;
+      const ctx = detectPageContext();
+      if (ctx.type === 'post') {
+        runSinglePostDownload(ctx.shortcode, ctx.usernameHint);
+      } else if (ctx.type === 'profile') {
+        const rawMax = shadowRoot.getElementById('maxPostsInput').value.trim();
+        const maxPosts = rawMax ? Math.max(1, parseInt(rawMax, 10) || 0) : 0;
+        runProfileBatchDownload(ctx.username, maxPosts);
+      }
+    });
+
+    shadowRoot.getElementById('pauseBtn').addEventListener('click', () => {
+      if (!taskState.running) return;
+      taskState.paused = !taskState.paused;
+      updateStatus(taskState.paused ? '已暂停，点击“继续”恢复' : '继续下载中...');
+    });
+
+    shadowRoot.getElementById('stopBtn').addEventListener('click', () => {
+      if (!taskState.running) return;
+      taskState.aborted = true;
+      taskState.paused = false;
+      updateStatus('正在停止...');
+    });
+
+    document.body.appendChild(uiHost);
+  }
+
+  function renderPanel() {
+    ensureUiMounted();
+    if (!shadowRoot) return;
+
+    const pillBtn = shadowRoot.getElementById('pillBtn');
+    const card = shadowRoot.getElementById('card');
+    const modeBadge = shadowRoot.getElementById('modeBadge');
+    const targetName = shadowRoot.getElementById('targetName');
+    const profileOptions = shadowRoot.getElementById('profileOptions');
+    const namingHint = shadowRoot.getElementById('namingHint');
+    const actionBtn = shadowRoot.getElementById('actionBtn');
+    const runningControls = shadowRoot.getElementById('runningControls');
+    const pauseBtn = shadowRoot.getElementById('pauseBtn');
+    const includeChk = shadowRoot.getElementById('includeVideosChk');
+    const maxPostsInput = shadowRoot.getElementById('maxPostsInput');
+    const pageDelayInput = shadowRoot.getElementById('pageDelayInput');
+    const statusBox = shadowRoot.getElementById('statusBox');
+    const progressWrap = shadowRoot.getElementById('progressWrap');
+    const progressLabel = shadowRoot.getElementById('progressLabel');
+    const progressCounter = shadowRoot.getElementById('progressCounter');
+    const progressFill = shadowRoot.getElementById('progressFill');
+    const statusMain = shadowRoot.getElementById('statusMain');
+    const statusSub = shadowRoot.getElementById('statusSub');
+    const statsBar = shadowRoot.getElementById('statsBar');
+
+    // 页面既不是主页也不是帖子，且没有正在执行的任务 -> 隐藏整个悬浮窗
+    const shouldShow = taskState.running || currentContext.type === 'profile' || currentContext.type === 'post';
+    if (!shouldShow) {
+      pillBtn.classList.add('hidden');
+      card.classList.add('hidden');
+      return;
+    }
+
+    const minimized = Boolean(getStoredValue(STORAGE_KEYS.minimized, false));
+    if (minimized) {
+      pillBtn.classList.remove('hidden');
+      card.classList.add('hidden');
+      if (taskState.running) {
+        const p = taskState.progress;
+        if (p.total > 0) {
+          const pct = Math.min(100, Math.round((p.current / p.total) * 100));
+          pillBtn.textContent = `⬇ ${p.current}/${p.total} (${pct}%)`;
+        } else {
+          pillBtn.textContent = `⬇ 已处理 ${p.current} ${p.unit}`;
+        }
+      } else {
+        pillBtn.textContent = '⬇ IG 下载';
+      }
+      return;
+    }
+
+    pillBtn.classList.add('hidden');
+    card.classList.remove('hidden');
+
+    // 任务执行中锁定展示当前任务模式；空闲时跟随页面上下文切换
+    const activeMode = taskState.running ? taskState.mode : currentContext.type;
+
+    if (activeMode === 'post') {
+      modeBadge.textContent = '帖子页面';
+      modeBadge.className = 'badge post';
+      targetName.textContent = taskState.running
+        ? taskState.targetLabel
+        : currentContext.shortcode || '';
+      profileOptions.classList.add('hidden');
+      actionBtn.textContent = taskState.running ? '正在下载帖子...' : '下载当前帖子';
+      namingHint.textContent = '命名：用户名_帖子数字ID_01.ext';
+    } else {
+      const uname = taskState.running
+        ? taskState.targetLabel
+        : `@${currentContext.username || ''}`;
+      modeBadge.textContent = '用户主页';
+      modeBadge.className = 'badge';
+      targetName.textContent = uname;
+      profileOptions.classList.remove('hidden');
+      actionBtn.textContent = taskState.running ? '正在批量下载...' : '批量下载全部帖子';
+      const rawName = taskState.running
+        ? taskState.targetLabel.replace(/^@/, '')
+        : currentContext.username || '用户名';
+      namingHint.textContent = `命名：${rawName}_帖子数字ID_01.ext`;
+    }
+
+    includeChk.disabled = taskState.running;
+    maxPostsInput.disabled = taskState.running;
+    pageDelayInput.disabled = taskState.running;
+    actionBtn.disabled = taskState.running;
+
+    if (taskState.running) {
+      runningControls.classList.remove('hidden');
+      pauseBtn.textContent = taskState.paused ? '继续' : '暂停';
+    } else {
+      runningControls.classList.add('hidden');
+    }
+
+    // 状态与进度显示
+    const hasStatus = taskState.running || (taskState.statusText && taskState.statusText !== '就绪');
+    if (hasStatus) {
+      statusBox.classList.remove('hidden');
+
+      // 进度条与 xxx/xxxx 计数
+      const p = taskState.progress;
+      const showProgress = taskState.running || p.total > 0 || p.current > 0;
+      if (showProgress) {
+        progressWrap.classList.remove('hidden');
+        progressLabel.textContent = p.unit === '文件' ? '文件进度' : '帖子进度';
+        if (p.total > 0) {
+          const pct = Math.min(100, Math.round((p.current / p.total) * 100));
+          progressCounter.textContent = `${p.current} / ${p.total} (${pct}%)`;
+          progressFill.classList.remove('indeterminate');
+          progressFill.style.width = `${pct}%`;
+        } else {
+          progressCounter.textContent = `已处理 ${p.current} ${p.unit}`;
+          if (taskState.running) {
+            progressFill.classList.add('indeterminate');
+            progressFill.style.width = '';
+          } else {
+            progressFill.classList.remove('indeterminate');
+            const finishedCleanly =
+              !taskState.aborted && !String(taskState.statusText || '').startsWith('出错');
+            progressFill.style.width = finishedCleanly ? '100%' : '0%';
+          }
+        }
+      } else {
+        progressWrap.classList.add('hidden');
+      }
+
+      statusMain.textContent = taskState.statusText;
+      if (taskState.detailText) {
+        statusSub.classList.remove('hidden');
+        statusSub.textContent = taskState.detailText;
+      } else {
+        statusSub.classList.add('hidden');
+      }
+
+      const st = taskState.stats;
+      if (st.postsScanned > 0 || st.filesDownloaded > 0 || st.filesSkipped > 0 || st.filesFailed > 0) {
+        statsBar.classList.remove('hidden');
+        const postPart =
+          taskState.mode === 'profile' && p.total > 0
+            ? `帖子: ${st.postsScanned}/${p.total}`
+            : `帖子: ${st.postsScanned}`;
+        statsBar.textContent =
+          `${postPart} | 已下: ${st.filesDownloaded} | 跳过: ${st.filesSkipped} | 失败: ${st.filesFailed}`;
+      } else {
+        statsBar.classList.add('hidden');
+      }
+    } else {
+      statusBox.classList.add('hidden');
+    }
+  }
+
+  // =========================
+  // SPA 路由监听
+  // =========================
+  function handleRouteChange(force = false) {
+    if (!force && location.href === lastUrl) return;
+    lastUrl = location.href;
+
+    const nextCtx = detectPageContext(location.pathname);
+    const changed =
+      nextCtx.type !== currentContext.type ||
+      nextCtx.username !== currentContext.username ||
+      nextCtx.shortcode !== currentContext.shortcode;
+
+    currentContext = nextCtx;
+    if (changed && !taskState.running) {
+      taskState.statusText = '就绪';
+      taskState.detailText = '';
+      taskState.progress = {
+        current: 0,
+        total: 0,
+        unit: nextCtx.type === 'post' ? '文件' : '帖',
+      };
+      taskState.stats = {
+        postsScanned: 0,
+        postsMatched: 0,
+        filesDownloaded: 0,
+        filesSkipped: 0,
+        filesFailed: 0,
+      };
+    }
+    renderPanel();
+  }
+
+  function installRouteWatcher() {
+    const wrapHistory = (fnName) => {
+      try {
+        const orig = PAGE_WINDOW.history[fnName];
+        if (typeof orig === 'function' && !orig.__igDlPatched) {
+          const wrapped = function () {
+            const ret = orig.apply(this, arguments);
+            setTimeout(() => handleRouteChange(false), 50);
+            return ret;
+          };
+          wrapped.__igDlPatched = true;
+          PAGE_WINDOW.history[fnName] = wrapped;
+        }
+      } catch (_) {}
+    };
+
+    wrapHistory('pushState');
+    wrapHistory('replaceState');
+    window.addEventListener('popstate', () => setTimeout(() => handleRouteChange(false), 50));
+    setInterval(() => handleRouteChange(false), 600);
+  }
+
+  // =========================
+  // 启动入口
+  // =========================
+  installNetworkSniffer();
+
+  const onReady = () => {
+    installRouteWatcher();
+    handleRouteChange(true);
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', onReady, { once: true });
+  } else {
+    onReady();
+  }
+})();

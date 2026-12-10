@@ -1,5 +1,6 @@
 // ==UserScript==
 // @name         DZMM 真人聊天记录导出
+// @namespace    local.dzmm-human-chat-export
 // @version      0.1.1
 // @description  将当前账号有权查看的 DZMM 真人单聊或群聊完整导出为 HTML、Markdown 或 JSON。
 // @author       GZhonghui
