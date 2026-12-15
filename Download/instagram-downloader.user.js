@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Instagram 帖子与主页批量下载器
 // @namespace    local.instagram-downloader
-// @version      1.1.0
-// @description  在 Instagram 用户主页批量下载全部普通帖子，在帖子页面下载当前帖子；支持开关“包含视频”，统一命名为 用户名_帖子数字ID_01.ext
+// @version      1.2.0
+// @description  在 Instagram 用户主页批量下载全部普通帖子，在帖子页面下载当前帖子；支持开关“包含视频”与“包含协作者帖子（非原作者）”，统一命名为 用户名_帖子数字ID_01.ext
 // @author       GZhonghui
 // @homepageURL  https://github.com/GZhonghui/Tools
 // @match        https://www.instagram.com/*
@@ -27,6 +27,7 @@
   // =========================
   const STORAGE_KEYS = {
     includeVideos: 'ig_dl_include_videos',
+    includeCollabPosts: 'ig_dl_include_collab_posts',
     pageDelayMs: 'ig_dl_page_delay_ms',
     fileDelayMs: 'ig_dl_file_delay_ms',
     minimized: 'ig_dl_minimized',
@@ -79,6 +80,7 @@
     stats: {
       postsScanned: 0,
       postsMatched: 0,
+      postsSkippedCollab: 0,
       filesDownloaded: 0,
       filesSkipped: 0,
       filesFailed: 0,
@@ -174,8 +176,12 @@
       .replace(/\.+$/g, '') || 'instagram';
   }
 
-  function normalizePk(val) {
+  function normalizePk(val, allowUnsafeNumber = false) {
     if (val === null || val === undefined) return '';
+    if (typeof val === 'number') {
+      if (!Number.isFinite(val)) return '';
+      if (!allowUnsafeNumber && !Number.isSafeInteger(val)) return '';
+    }
     const raw = String(val).trim();
     const head = raw.split('_')[0];
     return /^\d+$/.test(head) ? head : '';
@@ -390,7 +396,7 @@
 
   /**
    * 将任意格式的帖子对象统一解析为标准下载结构：
-   * { pk, shortcode, username, items: [{ index, type, url, ext }], needsDetail }
+   * { pk, shortcode, username, authorUsername, authorId, items: [{ index, type, url, ext }], needsDetail }
    */
   function extractPostMedia(rawPost, fallbackUsername = '') {
     if (!rawPost || typeof rawPost !== 'object') return null;
@@ -399,13 +405,23 @@
     const pk =
       normalizePk(rawPost.pk) ||
       normalizePk(rawPost.id) ||
-      (shortcode ? shortcodeToMediaId(shortcode) : '');
+      (shortcode ? shortcodeToMediaId(shortcode) : '') ||
+      normalizePk(rawPost.pk, true);
 
     if (!pk) return null;
 
-    const username =
+    const authorUsername =
       rawPost?.user?.username ||
       rawPost?.owner?.username ||
+      '';
+    const authorId =
+      normalizePk(rawPost?.user?.pk) ||
+      normalizePk(rawPost?.user?.id) ||
+      normalizePk(rawPost?.owner?.pk) ||
+      normalizePk(rawPost?.owner?.id) ||
+      '';
+    const username =
+      authorUsername ||
       fallbackUsername ||
       'instagram';
 
@@ -448,7 +464,25 @@
       needsDetail = true;
     }
 
-    return { pk, shortcode, username, items, needsDetail };
+    return { pk, shortcode, username, authorUsername, authorId, items, needsDetail };
+  }
+
+  /**
+   * 判断该帖子在当前用户主页下是否属于“以协作者身份（非原作者）”参与的共创帖
+   */
+  function isNonOriginalAuthorPost(post, profileUsername, profileUserId = '') {
+    if (!post) return false;
+    const targetUser = String(profileUsername || '').trim().toLowerCase();
+    const authorUser = String(post.authorUsername || '').trim().toLowerCase();
+    if (authorUser && targetUser) {
+      return authorUser !== targetUser;
+    }
+    const targetUid = normalizePk(profileUserId);
+    const authorUid = normalizePk(post.authorId);
+    if (authorUid && targetUid) {
+      return authorUid !== targetUid;
+    }
+    return false;
   }
 
   function buildFilename(username, pk, index, ext) {
@@ -475,7 +509,11 @@
 
   function cacheMediaObject(obj) {
     const code = obj.code || obj.shortcode;
-    const pk = normalizePk(obj.pk) || normalizePk(obj.id) || (code ? shortcodeToMediaId(code) : '');
+    const pk =
+      normalizePk(obj.pk) ||
+      normalizePk(obj.id) ||
+      (code ? shortcodeToMediaId(code) : '') ||
+      normalizePk(obj.pk, true);
     if (!code && !pk) return;
 
     const newScore = mediaRichnessScore(obj);
@@ -533,6 +571,20 @@
     }
   }
 
+  function nodeHasCoauthor(node, lowerUsername) {
+    if (!node || !lowerUsername) return false;
+    const lists = [node.coauthor_producers, node.invited_coauthor_producers];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const u of list) {
+        if (typeof u?.username === 'string' && u.username.toLowerCase() === lowerUsername) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function captureTimelineConnection(conn, reqMeta = null) {
     if (!conn || !Array.isArray(conn.edges)) return;
 
@@ -548,14 +600,39 @@
       } catch (_) {}
     }
 
+    // SSR 场景无请求参数，且首帖可能是别人发起的共创帖：优先校验当前主页用户是否出现在作者或协作者中
     if (!uname) {
-      for (const edge of conn.edges) {
-        const u = edge?.node?.user?.username || edge?.node?.owner?.username;
-        if (u) {
-          uname = u;
-          break;
+      const ctx = detectPageContext();
+      const ctxLower = ctx.type === 'profile' ? ctx.username.toLowerCase() : '';
+      if (ctxLower) {
+        const matchesCtx = conn.edges.some((edge) => {
+          const n = edge?.node;
+          if (!n) return false;
+          const u = (n?.user?.username || n?.owner?.username || '').toLowerCase();
+          return u === ctxLower || nodeHasCoauthor(n, ctxLower);
+        });
+        if (matchesCtx) {
+          uname = ctx.username;
         }
       }
+    }
+
+    if (!uname) {
+      const counts = new Map();
+      let bestU = '';
+      let bestCount = 0;
+      for (const edge of conn.edges) {
+        const u = edge?.node?.user?.username || edge?.node?.owner?.username;
+        if (!u) continue;
+        const lowerU = u.toLowerCase();
+        const nextCount = (counts.get(lowerU) || 0) + 1;
+        counts.set(lowerU, nextCount);
+        if (nextCount > bestCount) {
+          bestCount = nextCount;
+          bestU = u;
+        }
+      }
+      uname = bestU;
     }
 
     if (!uname) {
@@ -1001,7 +1078,15 @@
     }
 
     return items.length > 0
-      ? { pk, shortcode, username: username || 'instagram', items, needsDetail: false }
+      ? {
+          pk,
+          shortcode,
+          username: username || 'instagram',
+          authorUsername: username || '',
+          authorId: '',
+          items,
+          needsDetail: false,
+        }
       : null;
   }
 
@@ -1534,6 +1619,7 @@
     taskState.stats = {
       postsScanned: 0,
       postsMatched: 0,
+      postsSkippedCollab: 0,
       filesDownloaded: 0,
       filesSkipped: 0,
       filesFailed: 0,
@@ -1644,8 +1730,10 @@
   async function runProfileBatchDownload(username, maxPostsLimit) {
     if (taskState.running) return;
     const includeVideos = Boolean(getStoredValue(STORAGE_KEYS.includeVideos, true));
+    const includeCollabPosts = Boolean(getStoredValue(STORAGE_KEYS.includeCollabPosts, false));
     const pageDelayMs = Math.max(500, Number(getStoredValue(STORAGE_KEYS.pageDelayMs, 1500)) || 1500);
     const fileDelayMs = Math.max(200, Number(getStoredValue(STORAGE_KEYS.fileDelayMs, 450)) || 450);
+    const lowerProfileUser = username.toLowerCase();
 
     resetTaskState('profile', `@${username}`);
     const seenPostPks = new Set(); // 去重（防止置顶帖或翻页重叠重复下载）
@@ -1653,12 +1741,14 @@
     let filesSinceCooldown = 0;
 
     try {
-      // 先获取用户总帖子数，用于进度条和 xxx/xxxx 展示
+      // 先获取用户总帖子数与用户 ID，用于进度条展示及协作者帖子判定兜底
       updateStatus(`正在获取 @${username} 的帖子总数...`);
       let profileTotalPosts = 0;
+      let profileUserId = '';
       try {
         const meta = await fetchUserProfileMeta(username);
         profileTotalPosts = meta.postCount || 0;
+        profileUserId = meta.userId || '';
       } catch (metaErr) {
         if (metaErr instanceof AbortError) throw metaErr;
         console.warn('[IG-DL] 获取总帖子数失败，将按动态计数显示进度:', metaErr.message);
@@ -1684,6 +1774,8 @@
               pk: rawItem.pk || shortcodeToMediaId(rawItem.code),
               shortcode: rawItem.code,
               username,
+              authorUsername: '',
+              authorId: '',
               items: [],
               needsDetail: true,
             }
@@ -1711,18 +1803,55 @@
           continue;
         }
 
-        // 如果列表接口里的轮播子项或视频直链不完整，按需补查单帖详情
+        const currentProfileUid =
+          profileUserId || runtimeState.userIdByUsername.get(lowerProfileUser) || '';
+
+        // 未勾选“包含协作者帖子”时，跳过非当前用户主发的共创帖子
+        if (!includeCollabPosts && isNonOriginalAuthorPost(post, username, currentProfileUid)) {
+          taskState.stats.postsSkippedCollab++;
+          updateStatus(
+            `跳过协作者帖（原作者 @${post.authorUsername || post.username}）`,
+            `帖子 ID: ${post.pk}`
+          );
+          continue;
+        }
+
+        // 如果列表接口里的轮播子项、视频直链或作者信息不完整，按需补查单帖详情
         const onlyMissingSkippedVideo =
           !includeVideos &&
           post.items.length > 0 &&
           post.items.every((it) => it.type === 'video' && it.missingUrl);
 
-        if ((post.needsDetail || post.items.length === 0) && !onlyMissingSkippedVideo && post.shortcode) {
+        const hasDownloadableCandidate =
+          includeVideos ||
+          post.needsDetail ||
+          post.items.length === 0 ||
+          post.items.some((it) => it.type !== 'video');
+
+        const needsAuthorDetail =
+          !includeCollabPosts &&
+          hasDownloadableCandidate &&
+          !post.authorUsername &&
+          !(post.authorId && currentProfileUid);
+
+        if (
+          (post.needsDetail || post.items.length === 0 || needsAuthorDetail) &&
+          !onlyMissingSkippedVideo &&
+          post.shortcode
+        ) {
           try {
             updateStatus(`正在补查帖子详情: ${post.shortcode}`, `帖子 ID: ${post.pk}`);
             const detailed = await fetchSinglePost(post.shortcode, username);
-            if (detailed && detailed.items.length > 0) {
-              post.items = detailed.items;
+            if (detailed) {
+              if (detailed.items.length > 0) {
+                post.items = detailed.items;
+              }
+              if (detailed.authorUsername) {
+                post.authorUsername = detailed.authorUsername;
+              }
+              if (detailed.authorId) {
+                post.authorId = detailed.authorId;
+              }
               post.username = detailed.username || post.username;
             }
             await cancellableSleep(450);
@@ -1730,6 +1859,16 @@
             if (detailErr instanceof AbortError) throw detailErr;
             console.warn(`[IG-DL] 补查帖子 ${post.shortcode} 详情失败:`, detailErr.message);
           }
+        }
+
+        // 补查详情后再次校验是否为非原作者的协作者帖子（如 DOM 兜底路径）
+        if (!includeCollabPosts && isNonOriginalAuthorPost(post, username, currentProfileUid)) {
+          taskState.stats.postsSkippedCollab++;
+          updateStatus(
+            `跳过协作者帖（原作者 @${post.authorUsername || post.username}）`,
+            `帖子 ID: ${post.pk}`
+          );
+          continue;
         }
 
         let downloadedInPost = 0;
@@ -1770,12 +1909,14 @@
         taskState.progress.total = taskState.stats.postsScanned;
       }
 
-      const { postsScanned, filesDownloaded, filesSkipped, filesFailed } = taskState.stats;
+      const { postsScanned, postsSkippedCollab, filesDownloaded, filesSkipped, filesFailed } = taskState.stats;
+      const summaryParts = [];
+      if (postsSkippedCollab > 0) summaryParts.push(`跳过协作者帖 ${postsSkippedCollab} 条`);
+      if (filesSkipped > 0) summaryParts.push(`跳过 ${filesSkipped} 个（视频/Reels）`);
+      if (filesFailed > 0) summaryParts.push(`失败 ${filesFailed} 个`);
       updateStatus(
         `批量下载完成！帖子 ${postsScanned} 条，文件 ${filesDownloaded} 个`,
-        filesSkipped > 0 || filesFailed > 0
-          ? `跳过 ${filesSkipped} 个（未含视频），失败 ${filesFailed} 个`
-          : `全部成功`
+        summaryParts.length > 0 ? summaryParts.join('，') : '全部成功'
       );
     } catch (err) {
       if (err instanceof AbortError) {
@@ -2093,6 +2234,13 @@
             </label>
           </div>
 
+          <div id="collabOptionRow" class="row hidden">
+            <label class="checkbox-label" title="开启后会同时下载当前用户作为协作者（非原作者）参与的共创帖子，文件名前缀保留原作者用户名">
+              <input type="checkbox" id="includeCollabChk" />
+              <span>包含协作者帖子（非原作者）</span>
+            </label>
+          </div>
+
           <div id="profileOptions" class="options-grid hidden">
             <div class="field">
               <label for="maxPostsInput">最多帖子数 (留空=全部)</label>
@@ -2136,6 +2284,13 @@
     includeChk.checked = Boolean(getStoredValue(STORAGE_KEYS.includeVideos, true));
     includeChk.addEventListener('change', () => {
       setStoredValue(STORAGE_KEYS.includeVideos, includeChk.checked);
+    });
+
+    const includeCollabChk = shadowRoot.getElementById('includeCollabChk');
+    includeCollabChk.checked = Boolean(getStoredValue(STORAGE_KEYS.includeCollabPosts, false));
+    includeCollabChk.addEventListener('change', () => {
+      setStoredValue(STORAGE_KEYS.includeCollabPosts, includeCollabChk.checked);
+      renderPanel();
     });
 
     const pageDelayInput = shadowRoot.getElementById('pageDelayInput');
@@ -2198,6 +2353,8 @@
     const runningControls = shadowRoot.getElementById('runningControls');
     const pauseBtn = shadowRoot.getElementById('pauseBtn');
     const includeChk = shadowRoot.getElementById('includeVideosChk');
+    const collabOptionRow = shadowRoot.getElementById('collabOptionRow');
+    const includeCollabChk = shadowRoot.getElementById('includeCollabChk');
     const maxPostsInput = shadowRoot.getElementById('maxPostsInput');
     const pageDelayInput = shadowRoot.getElementById('pageDelayInput');
     const statusBox = shadowRoot.getElementById('statusBox');
@@ -2247,9 +2404,10 @@
       targetName.textContent = taskState.running
         ? taskState.targetLabel
         : currentContext.shortcode || '';
+      collabOptionRow.classList.add('hidden');
       profileOptions.classList.add('hidden');
       actionBtn.textContent = taskState.running ? '正在下载帖子...' : '下载当前帖子';
-      namingHint.textContent = '命名：用户名_帖子数字ID_01.ext';
+      namingHint.textContent = '命名：原作者用户名_帖子数字ID_01.ext';
     } else {
       const uname = taskState.running
         ? taskState.targetLabel
@@ -2257,15 +2415,20 @@
       modeBadge.textContent = '用户主页';
       modeBadge.className = 'badge';
       targetName.textContent = uname;
+      collabOptionRow.classList.remove('hidden');
       profileOptions.classList.remove('hidden');
       actionBtn.textContent = taskState.running ? '正在批量下载...' : '批量下载全部帖子';
       const rawName = taskState.running
         ? taskState.targetLabel.replace(/^@/, '')
         : currentContext.username || '用户名';
-      namingHint.textContent = `命名：${rawName}_帖子数字ID_01.ext`;
+      const includeCollab = Boolean(getStoredValue(STORAGE_KEYS.includeCollabPosts, false));
+      namingHint.textContent = includeCollab
+        ? '命名：原作者用户名_帖子数字ID_01.ext'
+        : `命名：${rawName}_帖子数字ID_01.ext`;
     }
 
     includeChk.disabled = taskState.running;
+    includeCollabChk.disabled = taskState.running;
     maxPostsInput.disabled = taskState.running;
     pageDelayInput.disabled = taskState.running;
     actionBtn.disabled = taskState.running;
@@ -2318,14 +2481,22 @@
       }
 
       const st = taskState.stats;
-      if (st.postsScanned > 0 || st.filesDownloaded > 0 || st.filesSkipped > 0 || st.filesFailed > 0) {
+      if (
+        st.postsScanned > 0 ||
+        st.postsSkippedCollab > 0 ||
+        st.filesDownloaded > 0 ||
+        st.filesSkipped > 0 ||
+        st.filesFailed > 0
+      ) {
         statsBar.classList.remove('hidden');
         const postPart =
           taskState.mode === 'profile' && p.total > 0
             ? `帖子: ${st.postsScanned}/${p.total}`
             : `帖子: ${st.postsScanned}`;
+        const collabPart =
+          st.postsSkippedCollab > 0 ? ` | 跳过协作: ${st.postsSkippedCollab}帖` : '';
         statsBar.textContent =
-          `${postPart} | 已下: ${st.filesDownloaded} | 跳过: ${st.filesSkipped} | 失败: ${st.filesFailed}`;
+          `${postPart} | 已下: ${st.filesDownloaded}${collabPart} | 跳过: ${st.filesSkipped} | 失败: ${st.filesFailed}`;
       } else {
         statsBar.classList.add('hidden');
       }
@@ -2359,6 +2530,7 @@
       taskState.stats = {
         postsScanned: 0,
         postsMatched: 0,
+        postsSkippedCollab: 0,
         filesDownloaded: 0,
         filesSkipped: 0,
         filesFailed: 0,
