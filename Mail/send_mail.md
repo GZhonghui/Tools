@@ -35,7 +35,7 @@ go build -o Mail/send_mail Mail/send_mail.go
 
 ## 设置发件邮箱
 
-直接编辑 `Mail/config.json`，把 `username` 改为完整的发件邮箱地址，`password` 填该帐号的应用专用密码或 SMTP 授权码。Git 会忽略这个文件。新克隆的工作目录可按以下格式创建它。
+将模板文件 `Mail/config.example.json` 复制为 `Mail/config.json`，把 `username` 改为完整的发件邮箱地址，`password` 填该帐号的应用专用密码或 SMTP 授权码；`default_to` 为可选的默认收件邮箱（支持单个邮箱字符串或邮箱列表，调用脚本时省略 `--to` 则使用此地址）。Git 会忽略 `Mail/config.json`，不会提交本地密钥。新克隆的工作目录也可按以下格式手动创建它。
 
 ```json
 {
@@ -43,7 +43,8 @@ go build -o Mail/send_mail Mail/send_mail.go
   "port": 465,
   "security": "ssl",
   "username": "your-account@gmail.com",
-  "password": "REPLACE_WITH_APP_PASSWORD"
+  "password": "REPLACE_WITH_APP_PASSWORD",
+  "default_to": "recipient@example.com"
 }
 ```
 
@@ -60,9 +61,11 @@ Python 从脚本所在目录读取配置。Go 优先读取可执行文件同目�
 
 ```sh
 python3 Mail/send_mail.py --to recipient@example.com --subject "会议提醒" --body "周五下午三点见。"
+# 已在 Mail/config.json 配置 default_to 时，可省略 --to：
+python3 Mail/send_mail.py --subject "会议提醒" --body "周五下午三点见。"
 ```
 
-使用 Go 时，将命令开头的 `python3 Mail/send_mail.py` 换成 `go run Mail/send_mail.go`。每个 `--to` 填一个收件地址，可重复传入。
+使用 Go 时，将命令开头的 `python3 Mail/send_mail.py` 换成 `go run Mail/send_mail.go`。每个 `--to` 填一个收件地址，可重复传入；传入 `--to` 时会覆盖 `default_to`。
 
 ## 正文内嵌图片并添加附件
 

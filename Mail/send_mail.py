@@ -15,10 +15,14 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from pathlib import Path
 
+SCRIPT_VERSION = "0.2.0"
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--to", action="append", required=True, help="收件邮箱，可重复")
+    parser.add_argument("--version", action="version", version=f"send_mail.py v{SCRIPT_VERSION}")
+    parser.add_argument("--to", action="append", default=[],
+                        help="收件邮箱，可重复；省略时使用 config.json 中的 default_to")
     parser.add_argument("--subject", required=True, help="邮件标题")
     parser.add_argument("--body", help="纯文本正文，也可用作 HTML 邮件的备用正文")
     parser.add_argument("--html-file", type=Path, help="UTF-8 编码的 HTML 正文文件")
@@ -59,6 +63,22 @@ def load_config():
     if config["security"] not in ("ssl", "starttls"):
         raise ValueError("security 须为 ssl 或 starttls")
     validate_mailbox(config["username"], "username")
+    raw_default_to = config.get("default_to")
+    if raw_default_to is None or raw_default_to == "":
+        default_to = []
+    elif isinstance(raw_default_to, str):
+        validate_mailbox(raw_default_to, "default_to")
+        default_to = [raw_default_to]
+    elif isinstance(raw_default_to, list):
+        default_to = []
+        for item in raw_default_to:
+            if not isinstance(item, str):
+                raise ValueError("config.json 中的 default_to 须为邮箱字符串或邮箱列表")
+            validate_mailbox(item, "default_to")
+            default_to.append(item)
+    else:
+        raise ValueError("config.json 中的 default_to 须为邮箱字符串或邮箱列表")
+    config["default_to"] = default_to
     return config
 
 
@@ -71,8 +91,11 @@ def media_type(path):
     return content_type.split("/", 1)
 
 
-def build_message(args, sender):
-    for recipient in args.to:
+def build_message(args, sender, recipients=None):
+    recipients = list(args.to if recipients is None else recipients)
+    if not recipients:
+        raise ValueError("请通过 --to 指定收件邮箱，或在 config.json 中配置 default_to")
+    for recipient in recipients:
         validate_mailbox(recipient, "--to")
     if not args.subject.strip() or has_control(args.subject):
         raise ValueError("--subject 需要非空的单行标题")
@@ -81,7 +104,7 @@ def build_message(args, sender):
 
     msg = EmailMessage(policy=policy.SMTP)
     msg["From"] = sender
-    msg["To"] = ", ".join(args.to)
+    msg["To"] = ", ".join(recipients)
     msg["Subject"] = args.subject
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid()
@@ -145,10 +168,12 @@ def send(config, msg, recipients):
 
 def main():
     args = parse_args()
+    print(f"send_mail.py v{SCRIPT_VERSION}", flush=True)
     try:
         config = load_config()
-        msg = build_message(args, config["username"])
-        send(config, msg, args.to)
+        recipients = args.to or config["default_to"]
+        msg = build_message(args, config["username"], recipients)
+        send(config, msg, recipients)
     except smtplib.SMTPRecipientsRefused as exc:
         error = "服务器拒收以下地址：" + ", ".join(exc.recipients)
     except smtplib.SMTPAuthenticationError as exc:

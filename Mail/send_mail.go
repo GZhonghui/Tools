@@ -27,9 +27,37 @@ import (
 	"unicode/utf8"
 )
 
+const scriptVersion = "0.2.0"
+
+type defaultRecipients []string
+
+func (d *defaultRecipients) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*d = nil
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(trimmed, &single); err == nil {
+		if single == "" {
+			*d = nil
+			return nil
+		}
+		*d = []string{single}
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(trimmed, &list); err == nil {
+		*d = list
+		return nil
+	}
+	return errors.New("default_to 须为邮箱字符串或邮箱列表")
+}
+
 type config struct {
 	Host, Security, Username, Password string
 	Port                               int
+	DefaultTo                          defaultRecipients `json:"default_to"`
 }
 
 func mailbox(s string) bool {
@@ -74,6 +102,11 @@ func loadConfig() (config, error) {
 	if cfg.Security != "ssl" && cfg.Security != "starttls" {
 		return cfg, errors.New("security 应为 ssl 或 starttls")
 	}
+	for _, recipient := range cfg.DefaultTo {
+		if !mailbox(recipient) {
+			return cfg, fmt.Errorf("请检查 %s 中的 default_to (需要完整邮箱地址)", path)
+		}
+	}
 	return cfg, nil
 }
 
@@ -88,25 +121,29 @@ func (v *values) Set(s string) error {
 type options struct {
 	to, images, attachments values
 	subject, body, htmlFile string
-	hasBody                 bool
+	hasBody, showVersion    bool
 }
 
 func parseOptions() (options, error) {
 	var o options
-	flag.Var(&o.to, "to", "收件人邮箱，可重复传入")
+	flag.BoolVar(&o.showVersion, "version", false, "显示版本号并退出")
+	flag.Var(&o.to, "to", "收件人邮箱，可重复传入；省略时使用 config.json 中的 default_to")
 	flag.StringVar(&o.subject, "subject", "", "邮件标题（必填）")
 	flag.StringVar(&o.body, "body", "", "纯文本正文")
 	flag.StringVar(&o.htmlFile, "html-file", "", "UTF-8 编码的 HTML 正文文件")
 	flag.Var(&o.images, "image", "内嵌图片 ID=PATH，在 HTML 中用 cid:ID 引用，可重复传入")
 	flag.Var(&o.attachments, "attach", "附件路径，可重复传入")
 	flag.Parse()
+	if o.showVersion {
+		return o, nil
+	}
 	flag.Visit(func(f *flag.Flag) {
 		if f.Name == "body" {
 			o.hasBody = true
 		}
 	})
-	if flag.NArg() > 0 || len(o.to) == 0 || strings.TrimSpace(o.subject) == "" {
-		return o, errors.New("需要 --to 和 --subject，所有内容请通过命名参数传入")
+	if flag.NArg() > 0 || strings.TrimSpace(o.subject) == "" {
+		return o, errors.New("需要 --subject，所有内容请通过命名参数传入")
 	}
 	if strings.IndexFunc(o.subject, unicode.IsControl) >= 0 {
 		return o, errors.New("邮件标题包含控制字符")
@@ -417,15 +454,29 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	fmt.Printf("send_mail.go v%s\n", scriptVersion)
+	if opts.showVersion {
+		return nil
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
+	}
+	if len(opts.to) == 0 {
+		if len(cfg.DefaultTo) == 0 {
+			return errors.New("请通过 --to 指定收件邮箱，或在 config.json 中配置 default_to")
+		}
+		opts.to = values(cfg.DefaultTo)
 	}
 	message, err := buildMessage(cfg.Username, opts)
 	if err != nil {
 		return err
 	}
-	return send(cfg, opts.to, message)
+	if err := send(cfg, opts.to, message); err != nil {
+		return err
+	}
+	fmt.Println("SMTP 服务器已接受邮件。")
+	return nil
 }
 
 func main() {
@@ -433,5 +484,4 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Println("SMTP 服务器已接受邮件。")
 }

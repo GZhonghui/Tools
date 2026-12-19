@@ -3,5 +3,6 @@
   "port": 465,
   "security": "ssl",
   "username": "your-account@gmail.com",
-  "password": "REPLACE_WITH_APP_PASSWORD"
+  "password": "REPLACE_WITH_APP_PASSWORD",
+  "default_to": "recipient@example.com"
 }
