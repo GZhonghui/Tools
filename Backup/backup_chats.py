@@ -6,11 +6,13 @@ python3 backup_chats.py --dry-run           # 预览范围和体积，不写文�
 python3 backup_chats.py                     # 使用默认备份路径（自动兼容 T3 Code 目录）
 python3 backup_chats.py --only antigravity  # 只备份 Antigravity (CLI + T3 Code)
 python3 backup_chats.py --only dsh          # 只备份 DeepSeek Harness
+python3 backup_chats.py --only pi           # 只备份 Pi (CLI + T3 Code)
+python3 backup_chats.py --only opencode     # 只备份 OpenCode (CLI + T3 Code)
 python3 backup_chats.py --no-t3             # 仅扫描各工具默认目录，不拓展 T3 Code 目录
 python3 backup_chats.py --user cone-server  # 自定义整个目录标签，也可指定旧标签
 
 启动时输出脚本名和版本号。
-备份范围：扫描 Codex、Claude Code、Antigravity (CLI / T3 Code) 和 dsh 的本地会话目录，覆盖所有项目，
+备份范围：扫描 Codex、Claude Code、Antigravity、dsh、Pi 和 OpenCode 的本地会话（含在 T3 Code 中产生的），覆盖所有项目，
 不会只备份当前项目，也不按启动目录或会话所属项目路径筛选。
 默认读取当前系统账户的会话，并自动发现 T3 Code 隔离目录（~/.t3/userdata/providers/）；
 若某个工具实际拓展了扫描范围，会在日志中明确输出 [范围拓展提醒] 并列出全部扫描目录。
@@ -19,12 +21,20 @@ python3 backup_chats.py --user cone-server  # 自定义整个目录标签，也�
 --only 可限定其中一种工具。仅处理本地仍存在的记录，并按下述规则排除子代理等内容。
 请在宿主机普通终端执行，不要在 Agent 终端沙箱中运行（沙箱会隐藏宿主机数据目录）。
 
-默认备份路径为 __file__ 所在目录/../chat/<用户名>@<短主机名>/{codex,cc,antigravity,dsh}/。
+【注意】OpenCode 尚未经过实际使用验证（截至 2026-12-23）：只用临时安装的 OpenCode 加假模型生成的数据库测过解析，
+没有用日常对话测过，在 T3 Code 中运行 OpenCode 的情况只核对了源码。第一次使用时请确认真的备份到了：
+1. 运行 python3 backup_chats.py --only opencode --dry-run --verbose，会话数应与实际相符；
+   显示“源目录不存在，跳过”或“0 个会话”就是没有备份到，可用 opencode debug paths db 查看数据库实际位置。
+2. 正式备份后打开几个 .md，确认用户和助手的消息都完整，并且终端和 T3 Code 里的会话都在。
+确认无误后可删除本段。
+
+默认备份路径为 __file__ 所在目录/../chat/<用户名>@<短主机名>/{codex,cc,antigravity,dsh,pi,opencode}/。
 __file__ 指本脚本文件。短主机名取第一个点之前的部分，与 Bash 提示符一致。
 传入 --output ./chat 会改用启动命令时的当前目录下的 chat/，也可以用绝对路径指定备份根目录。
 旧版备份留在原目录，可用 --user 指定原标签继续写入。
 
 Python 3.14 起可用标准库 compression.zstd 读取 dsh 压缩日志；缺少该模块时使用系统 zstd 命令。
+OpenCode 的 SQLite 数据库用标准库 sqlite3 只读打开，可在 OpenCode 运行时备份。
 不调用模型、不执行 Git、不修改源记录。
 排除工具调用/输出、思考过程、系统提示、注入的环境说明、子代理对话及附件数据。
 保留助手面向用户的进度消息和最终回复。兼容 Codex 新旧消息事件并去除镜像重复；
@@ -32,7 +42,9 @@ Python 3.14 起可用标准库 compression.zstd 读取 dsh 压缩日志；缺少
 这是可阅读的对话归档，不能用于恢复 CLI 状态，正文中的密钥不会自动脱敏。
 
 记录位置与稳定性（Codex CLI 0.164.0、Claude Code 2.1.280 于 2026-10-25 核实；
-T3 Code 0.1.16 / pingdotgg/t3code@9a20dd5e5474 于 2026-12-17 源码核实）：
+T3 Code 0.1.16 / pingdotgg/t3code@9a20dd5e5474 于 2026-12-17 源码核实；
+Pi 1.11.0 于 2026-12-23 用本机会话核实；OpenCode 2.6.7 与 1.19.6 于 2026-12-23 按文档、源码核对，
+并用临时生成的数据库测试，未经实际使用验证，见上方【注意】）：
 - Codex 的官方默认根目录为 ~/.codex，可通过 CODEX_HOME 改址，本脚本也支持
   --codex-home。本机完整会话在 sessions/YYYY/MM/DD/rollout-*.jsonl，日期对应
   会话创建日期；正常 resume 会追加原会话，不会因当天日期变化而另建文件。
@@ -52,7 +64,7 @@ T3 Code 0.1.16 / pingdotgg/t3code@9a20dd5e5474 于 2026-12-17 源码核实）：
   （以及 codex / cc 在 ~/.t3/userdata/providers/ 下非符号链接的独立会话目录），可用 --t3-home
   改址或 --no-t3 关闭，也可用 --antigravity-home 显式指定一个或多个目录。
   仅导出含用户直接输入的会话，跳过由系统发起的后台子代理。
-- T3 Code 兼容背景与 4 个 Agent 的特殊情况（按 T3 Code 0.1.16 / commit 9a20dd5e5474 源码核对）：
+- T3 Code 兼容背景与 6 个 Agent 的特殊情况（按 T3 Code 0.1.16 / commit 9a20dd5e5474 源码核对）：
   - 为什么 T3 Code 要插入自己的提示词：T3 Code 不只是聚合器，它自带 t3-code MCP 控制面与前端联动
     （跨模型/跨机器委派 delegate_task、浏览器/设备/HTML 预览、PR 关联与监听、密码弹窗、Plan/Default
     模式切换、前端文件绝对路径跳转、多目录仓库提示、以及切换模型/重启后的 portable handoff 历史回放）。
@@ -77,7 +89,15 @@ T3 Code 0.1.16 / pingdotgg/t3code@9a20dd5e5474 于 2026-12-17 源码核实）：
        普通终端执行。
   - DeepSeek Harness / dsh（独立 CLI，暂无 T3 内置后端）：沿用 ~/.dsh/sessions/ 下的分代/zstd 日志，
     仍保持通用 T3 清洗作为防御性兼容。
-- T3 Code 提示词清洗明细（覆盖 4 个 agent 的用户消息，永不修改助手回复）：
+  - Pi（标准目录 + 系统提示通道）：通过 pi --mode rpc 运行，与终端共用 ~/.pi/agent/sessions，无需额外扫描。
+    T3 指令由扩展写入 system 消息的 sections.t3_code_orchestration，不进入用户消息；跨模型内联 handoff 仍会
+    拼进用户消息，走通用清洗。T3 的标题生成等辅助调用使用 --no-session 或临时目录，不会留下会话。
+  - OpenCode（标准目录 + 系统提示通道）：通过 opencode 本地服务运行，与终端共用同一个数据库，无需额外扫描。
+    T3 指令走 system 参数（1.x）或会话级 instructions（2.x），跨模型内联 handoff 走通用清洗。T3 生成标题、提交信息时会建立名为
+    “T3 Code generate...” 的临时会话，用完即删，本脚本跳过这类会话。
+  - Pi / OpenCode 如在 T3 的 provider 实例里单独设置了环境变量（PI_CODING_AGENT_DIR、XDG_DATA_HOME 等）或
+    Pi 的 --session-dir，会话会写到别处，需用 --pi-home / --opencode-home 指定。
+- T3 Code 提示词清洗明细（覆盖 6 个 agent 的用户消息，永不修改助手回复）：
   - 外层注入标签（需同时匹配 T3 源码固定前缀，防止误删用户自写同名 XML）：<t3_code_instructions>、
     <t3_code_orchestration_instructions>、配对的 <user_request>（orchestrationInstructions.ts）；
     单行 <runtime_info>、<pull_request_linking>、<workspace_folders> 与尾部 t3_feedback 提示行
@@ -92,6 +112,23 @@ T3 Code 0.1.16 / pingdotgg/t3code@9a20dd5e5474 于 2026-12-17 源码核实）：
 - dsh 读取 ~/.dsh/sessions/<项目>/<会话 ID>/ 下的 session.jsonl 或 session.vN.jsonl，
   包括 .zstd 压缩版本。每个会话取编号最高的日志，升级后继续写入同一个 Markdown。
   DSH_HOME 或 --dsh-home 可改变根目录。
+- Pi 读取 ~/.pi/agent/sessions/--<项目路径>--/<时间>_<会话 ID>.jsonl，PI_CODING_AGENT_DIR 或 --pi-home 可改变根目录。
+  - 若用 PI_CODING_AGENT_SESSION_DIR 或 settings.json 的 sessionDir 改了会话目录，本脚本不会自动发现，
+    需把该目录传给 --pi-home（其中的 .jsonl 是平铺的，可直接识别）。
+  - 会话是树状结构，/tree 切换或 T3 回滚后，放弃的分支仍留在同一文件；本脚本按写入顺序导出全部分支。
+  - 只导出 user / assistant 正文，不含思考、工具调用、! 命令输出、压缩与分支摘要、扩展注入的 custom 消息。
+    /skill:名称 展开的技能全文还原为命令本身，命令行 @文件 展开的正文替换为 [附件已省略]。
+  - 更深层目录（如扩展保存的子代理会话）与 Pi 的 /resume 一样不读取。
+- OpenCode 的会话在 SQLite 数据库 ~/.local/share/opencode/opencode.db（macOS 也是此路径），可用
+  opencode debug paths db 查看。XDG_DATA_HOME 或 --opencode-home 可改变目录；目录内所有 opencode*.db 都会读取，
+  同一会话以 opencode.db 为准。OPENCODE_DB 指向其他目录时需用 --opencode-home 指定，文件名须符合 opencode*.db。
+  - 2.x 用 session_v2 / session_message / session_part 表，1.x 用 session / message / part 表。首次运行 2.x 会
+    把 1.x 会话迁入新表并保留旧表，本脚本优先读新表，旧表只补充尚未迁移的会话，不会重复导出。
+    迁移会改写部分附件提示，因此升级后旧会话的 Markdown 可能有少量差异。
+  - 数据库没有会话文件，导出到 opencode/sessions/<项目>/<会话 ID>.md，<项目> 的编码方式与 CC 相同。
+  - 跳过带 parent_id 的会话（子代理和自动化任务），不导出 synthetic / system / compaction / shell 等消息；
+    /fork 产生的会话会包含继承的旧消息。opencode run -f 拼入的文件正文替换为 [附件已省略]。
+  - 不支持 1.2.0 之前的 storage/ JSON 旧格式，1.2.0 首次启动时会把它导入数据库。
 - 这些是可依赖的当前默认约定，不是永不改变的存储接口。尤其 CC 官方明确说明
   JSONL 内部格式会随版本改变；Codex 的具体子目录/文件名在此按本机版本核对。
   每次运行应使用相同的系统账户、备份标签和配置根目录。
@@ -119,6 +156,9 @@ https://code.claude.com/docs/en/sessions#where-transcripts-are-stored
 https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically
 https://antigravity.google/docs/hooks
 https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/session/session-persistence-jsonl
+https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/session-format.md
+https://opencode.ai/docs/troubleshooting/
+https://github.com/anomalyco/opencode (2.6.7, commit e6a12c267125)
 https://github.com/pingdotgg/t3code (0.1.16, commit 9a20dd5e5474)
 """
 
@@ -126,7 +166,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import getpass
@@ -136,15 +176,26 @@ import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
+from urllib.parse import quote, unquote
 
 
-SCRIPT_VERSION = "v0.3.0"
+SCRIPT_VERSION = "v0.4.0"
 T3_COMPAT_VERSION = "0.1.16 (9a20dd5e5474)"
-TOOL_NAMES = {"codex": "Codex", "cc": "Claude Code", "antigravity": "Antigravity CLI", "dsh": "DeepSeek Harness (dsh)"}
+TOOL_NAMES = {"codex": "Codex", "cc": "Claude Code", "antigravity": "Antigravity CLI", "dsh": "DeepSeek Harness (dsh)",
+              "pi": "Pi", "opencode": "OpenCode"}
 DSH_LOG = re.compile(r"session(?:\.v([1-9][0-9]*))?\.jsonl(?:\.zstd)?")
+
+# Pi 把 /skill:名称 展开成技能全文、把命令行 @文件 展开成文件正文，都写在用户消息开头。
+PI_SKILL_BLOCK = re.compile(r'\A<skill name="([^"]+)" location="[^"]+">\n.*?\n</skill>(?:\n\n(.+))?\Z', re.S)
+PI_FILE_BLOCK = re.compile(r'<file name="/[^"\n]+">(?:\n.*?\n|[^<]*)</file>(?:\n|\Z)', re.S)
+# OpenCode 2.x 的 opencode run -f 把文本附件的正文拼在用户消息末尾。
+OPENCODE_FILE_BLOCK = re.compile(r'(?:\A|(?<=\n\n))<file name="[^"\n]+">\n.*?\n</file>(?=\n\n<file name="|\Z)', re.S)
+# T3 Code 用 OpenCode 生成标题、提交信息等内容时建立的临时会话，用完即删，中断时可能残留。
+OPENCODE_T3_HELPER_TITLE = re.compile(r"T3 Code generate[A-Z][A-Za-z]*")
 
 # 以下 T3 Code 注入规则按 T3 Code 0.1.16 (commit 9a20dd5e5474) 源码核对：
 # - packages/provider-core/src/server/orchestrationInstructions.ts
@@ -549,6 +600,16 @@ def candidates(root: Path, tool: str):
                     yield path
                     break
         return
+    if tool == "pi":
+        # 与 Pi 的 /resume 一致，只取各项目目录的直接子文件；自定义会话目录则直接平铺在 root 下。
+        for folder in (root, *matching_dirs(root / "sessions", "*")):
+            for path in sorted(folder.glob("*.jsonl")):
+                if not path.is_symlink() and path.is_file():
+                    yield path
+        return
+    if tool == "opencode":
+        yield from opencode_candidates(root)
+        return
     if tool == "dsh":
         for session in matching_dirs(root / "sessions", "*", "*"):
             generations = []
@@ -569,7 +630,49 @@ def candidates(root: Path, tool: str):
             yield path
 
 
+@contextmanager
+def opencode_db(path: Path):
+    """只读打开 OpenCode 数据库，返回 (连接, 表名集合)；整次读取处于同一个快照。"""
+    # 没有 -wal 说明无人写入，用 immutable 可避免 SQLite 在源目录新建 -wal/-shm 文件。
+    immutable = "" if path.with_name(path.name + "-wal").exists() else "&immutable=1"
+    try:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro{immutable}", uri=True, timeout=10)) as db:
+            db.execute("BEGIN")
+            yield db, {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    except sqlite3.Error as error:
+        raise ValueError(f"读取 {path.name} 失败：{error}") from error
+
+
+def project_dir_name(directory: str):
+    """沿用 CC projects/<project> 的编码方式，让同一项目在两边的目录名一致。"""
+    name = re.sub(r"[^A-Za-z0-9]", "-", directory) or "unknown"
+    if len(name) > 200:
+        name = f"{name[:200]}-{hashlib.sha256(directory.encode('utf-8')).hexdigest()[:8]}"
+    return name
+
+
+def opencode_candidates(root: Path):
+    """一个数据库含多个会话，因此产出虚拟路径 <数据库>/<项目目录名>/<会话 ID>，由 opencode_records 解析。"""
+    databases = [path for path in root.glob("opencode*.db") if not path.is_symlink() and path.is_file()]
+    seen = set()
+    # 主库优先：opencode-next.db 等旧库的会话会被 OpenCode 导入主库。
+    for path in sorted(databases, key=lambda path: (path.name != "opencode.db", path.name)):
+        sessions = {}
+        with opencode_db(path) as (db, tables):
+            # 升级到 V2 后旧的 session 表仍会保留，只用它补充尚未迁移的会话。
+            for table in ("session_v2", "session"):
+                if table in tables:
+                    for session_id, directory in db.execute(f"SELECT id, directory FROM {table} ORDER BY time_created, id"):
+                        sessions.setdefault(session_id, directory)
+        for session_id, directory in sessions.items():
+            if session_id not in seen:
+                seen.add(session_id)
+                yield path / project_dir_name(directory or "") / quote(session_id, safe="")
+
+
 def markdown_path(source: Path, tool: str):
+    if tool == "opencode":           # opencode*.db/<project>/<id>
+        return Path("sessions", source.parent.name, source.name + ".md")
     if tool == "antigravity":
         session = source.parents[2]  # brain/<id>/.system_generated/logs/transcript*.jsonl
     elif tool == "dsh":
@@ -727,6 +830,17 @@ def antigravity_message(record, order):
                        str(step) if isinstance(step, int) else "", t3_stripped=t3_stripped)
 
 
+def iso_timestamp(milliseconds):
+    if isinstance(milliseconds, int):
+        try:
+            when = datetime.fromtimestamp(milliseconds / 1000, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            pass  # 损坏的时间戳不影响消息正文。
+        else:
+            return when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return ""
+
+
 def dsh_message(record, order):
     kind, data = record.get("type"), record.get("data")
     if not isinstance(data, dict):
@@ -743,16 +857,115 @@ def dsh_message(record, order):
     text, t3_stripped = _extract_content_text(body.get("content"), strip_t3=role == "user")
     if not text:
         return None
-    timestamp = ""
-    milliseconds = record.get("time")
-    if isinstance(milliseconds, int):
+    return Message(role, text, iso_timestamp(record.get("time")), order, "response", str(body.get("id") or ""),
+                   t3_stripped=t3_stripped)
+
+
+def restore_pi_input(text: str):
+    """把 Pi 展开的 @文件正文和技能全文还原成用户实际输入的内容。"""
+    files, end = [], 0
+    while match := PI_FILE_BLOCK.match(text, end):
+        files.append("[附件已省略]\n")
+        end = match.end()
+    text = text[end:]
+    skill = PI_SKILL_BLOCK.match(text)
+    if skill:
+        text = f"/skill:{skill[1]} {skill[2] or ''}"
+    return "".join(files) + text
+
+
+def pi_message(record, order):
+    body = record.get("message")
+    if record.get("type") != "message" or not isinstance(body, dict):
+        return None
+    role, content = body.get("role"), body.get("content")
+    if role not in ("user", "assistant"):
+        return None
+    if role == "user":
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        content = [
+            {**block, "text": restore_pi_input(block["text"])}
+            if isinstance(block, dict) and isinstance(block.get("text"), str) else block
+            for block in (blocks if isinstance(blocks, list) else [])
+        ]
+    text, t3_stripped = _extract_content_text(content, strip_t3=role == "user")
+    if not text:
+        return None
+    return Message(role, text, str(record.get("timestamp") or ""), order, "response",
+                   str(record.get("id") or ""), t3_stripped=t3_stripped)
+
+
+def opencode_records(source: Path, transcript: Transcript):
+    """读出一个 OpenCode 会话，把 V1/V2 表结构统一成一条 session 记录加若干 message 记录。"""
+    session_id = unquote(source.name)
+
+    def load(raw):
         try:
-            when = datetime.fromtimestamp(milliseconds / 1000, timezone.utc)
-        except (OverflowError, OSError, ValueError):
-            pass  # 损坏的时间戳不影响消息正文。
-        else:
-            timestamp = when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    return Message(role, text, timestamp, order, "response", str(body.get("id") or ""), t3_stripped=t3_stripped)
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            transcript.bad_lines += 1
+            return {}
+        return data
+
+    with opencode_db(source.parents[1]) as (db, tables):
+        session = session_table = None
+        for table in ("session_v2", "session"):
+            if table in tables and not session:
+                session_table = table
+                session = db.execute(
+                    f"SELECT parent_id, title, directory FROM {table} WHERE id = ?", (session_id,)).fetchone()
+        if not session:
+            raise ValueError("读取期间会话被删除")
+        parent_id, title, directory = session
+        yield 0, {"type": "session", "id": session_id, "parentID": parent_id, "title": title, "cwd": directory}
+
+        # 没有 V1 消息的 session 表来自 V2 测试版（opencode-next.db），消息仍在 session_message。
+        is_v1 = session_table == "session" and "message" in tables and db.execute(
+            "SELECT 1 FROM message WHERE session_id = ? LIMIT 1", (session_id,)).fetchone()
+        parts, rows = defaultdict(list), []
+        if is_v1:
+            for message_id, raw in db.execute(
+                    "SELECT message_id, data FROM part WHERE session_id = ? ORDER BY id", (session_id,)):
+                part = load(raw)
+                # synthetic 是程序注入的内容（如 @文件的正文），ignored 不会发给模型。
+                if not (part.get("synthetic") or part.get("ignored")):
+                    parts[message_id].append(part)
+            for message_id, created, raw in db.execute(
+                    "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created, id", (session_id,)):
+                data = load(raw)
+                if data.get("summary") is not True:  # 助手消息的 summary=true 表示上下文压缩摘要。
+                    rows.append((message_id, data.get("role"), created, parts[message_id]))
+        elif "session_message" in tables:
+            if "session_part" in tables:
+                for message_id, raw in db.execute(
+                        "SELECT message_id, data FROM session_part WHERE session_id = ? AND type = 'text' ORDER BY ordinal",
+                        (session_id,)):
+                    parts[message_id].append(load(raw))
+            for message_id, role, created, raw in db.execute(
+                    "SELECT id, type, time_created, data FROM session_message "
+                    "WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq", (session_id,)):
+                data = load(raw)
+                if role == "user":
+                    text = OPENCODE_FILE_BLOCK.sub("[附件已省略]", str(data.get("text") or ""))
+                    content = [{"type": "text", "text": text}, *({"type": "file"} for _ in data.get("files") or ())]
+                else:
+                    # 新版把助手内容拆到 session_part，旧行仍内联在 content；两者并存时内联部分在后。
+                    content = parts[message_id] + (data.get("content") or [])
+                rows.append((message_id, role, created, content))
+        for order, (message_id, role, created, content) in enumerate(rows, 1):
+            yield order, {"type": "message", "id": message_id, "role": role, "time": created, "content": content}
+
+
+def opencode_message(record, order):
+    role = record["role"]
+    if role not in ("user", "assistant"):
+        return None
+    text, t3_stripped = _extract_content_text(record["content"], strip_t3=role == "user")
+    if not text:
+        return None
+    return Message(role, text, iso_timestamp(record["time"]), order, "response", record["id"], t3_stripped=t3_stripped)
 
 
 def zstd_lines(stream):
@@ -823,8 +1036,8 @@ def read_transcript(source: Path, tool: str):
     transcript = Transcript(markdown_path(source, tool).stem, 0)
     turn, got_meta = "initial", False
     has_user_input = False
-    with closing(log_lines(source, transcript)) as lines:
-        for order, record in json_records(lines, transcript):
+    with closing(opencode_records(source, transcript) if tool == "opencode" else log_lines(source, transcript)) as lines:
+        for order, record in lines if tool == "opencode" else json_records(lines, transcript):
             if tool == "codex":
                 payload = record.get("payload", {})
                 if not isinstance(payload, dict):
@@ -863,6 +1076,24 @@ def read_transcript(source: Path, tool: str):
                     transcript.project = str(record.get("cwd") or "")
                     continue
                 message = dsh_message(record, order)
+            elif tool == "pi":
+                if record.get("type") == "session":
+                    transcript.session_id = str(record.get("id") or transcript.session_id)
+                    transcript.project = str(record.get("cwd") or "")
+                    continue
+                message = pi_message(record, order)
+            elif tool == "opencode":
+                if record["type"] == "session":
+                    if record["parentID"]:
+                        transcript.skipped_reason = "子代理会话"
+                        return transcript
+                    if OPENCODE_T3_HELPER_TITLE.fullmatch(record["title"] or ""):
+                        transcript.skipped_reason = "T3 Code 临时会话"
+                        return transcript
+                    transcript.session_id = record["id"]
+                    transcript.project = record["cwd"] or ""
+                    continue
+                message = opencode_message(record, order)
             else:
                 raise ValueError(f"未知工具：{tool}")
             if message:
@@ -945,6 +1176,10 @@ def main(argv=None):
                         help="Antigravity 数据目录（可重复传入多个），默认 ~/.gemini/antigravity-cli 并自动拓展 T3 Code 目录")
     parser.add_argument("--dsh-home", dest="dsh_homes", action="append", type=Path,
                         help="DeepSeek Harness 数据目录（可重复传入多个），默认使用 DSH_HOME 或 ~/.dsh")
+    parser.add_argument("--pi-home", dest="pi_homes", action="append", type=Path,
+                        help="Pi 数据目录或自定义会话目录（可重复传入多个），默认使用 PI_CODING_AGENT_DIR 或 ~/.pi/agent")
+    parser.add_argument("--opencode-home", dest="opencode_homes", action="append", type=Path,
+                        help="OpenCode 数据库所在目录（可重复传入多个），默认 $XDG_DATA_HOME/opencode 或 ~/.local/share/opencode")
     parser.add_argument("--t3-home", type=Path, default=None,
                         help="T3 Code 数据根目录，默认使用 T3CODE_HOME 或 ~/.t3（用于自动发现隔离的 agent 目录）")
     parser.add_argument("--no-t3", action="store_true", help="关闭 T3 Code 隔离目录的自动拓展扫描")
@@ -973,12 +1208,16 @@ def main(argv=None):
         "cc": Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"),
         "antigravity": Path("~/.gemini/antigravity-cli"),
         "dsh": Path(os.environ.get("DSH_HOME") or "~/.dsh"),
+        "pi": Path(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent"),
+        "opencode": Path(os.environ.get("XDG_DATA_HOME") or "~/.local/share") / "opencode",
     }
     explicit_homes = {
         "codex": args.codex_homes,
         "cc": args.claude_homes,
         "antigravity": args.antigravity_homes,
         "dsh": args.dsh_homes,
+        "pi": args.pi_homes,
+        "opencode": args.opencode_homes,
     }
     tool_roots = {
         tool: resolve_tool_roots(tool, explicit_homes[tool], default_homes[tool], t3_home, include_t3=include_t3)
@@ -1068,7 +1307,7 @@ def main(argv=None):
                     except (OSError, ValueError, RecursionError) as error:
                         errors += 1
                         print(f"  错误：{tool}/{relative}{tag}: {error}", file=sys.stderr)
-            except OSError as error:
+            except (OSError, ValueError) as error:
                 errors += 1
                 print(f"  错误：遍历 {root}: {error}", file=sys.stderr)
             per_root_files.append((source_root.label, root_files))
