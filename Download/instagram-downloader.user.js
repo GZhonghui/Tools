@@ -1788,7 +1788,7 @@
 
   async function runSinglePostDownload(shortcode, usernameHint) {
     if (taskState.running) return;
-    const includeVideos = Boolean(getStoredValue(STORAGE_KEYS.includeVideos, true));
+    const includeVideos = Boolean(getStoredValue(STORAGE_KEYS.includeVideos, false));
     const fileDelayMs = Number(getStoredValue(STORAGE_KEYS.fileDelayMs, 450)) || 450;
 
     resetTaskState('post', shortcode);
@@ -1963,7 +1963,7 @@
 
   function readProfileTaskOptions(maxPostsLimit) {
     return {
-      includeVideos: Boolean(getStoredValue(STORAGE_KEYS.includeVideos, true)),
+      includeVideos: Boolean(getStoredValue(STORAGE_KEYS.includeVideos, false)),
       includeCollabPosts: Boolean(getStoredValue(STORAGE_KEYS.includeCollabPosts, false)),
       pageDelayMs: Math.max(500, Number(getStoredValue(STORAGE_KEYS.pageDelayMs, 1500)) || 1500),
       maxPostsLimit,
@@ -2571,7 +2571,7 @@
 
     // 初始化表单持久化状态
     const includeChk = shadowRoot.getElementById('includeVideosChk');
-    includeChk.checked = Boolean(getStoredValue(STORAGE_KEYS.includeVideos, true));
+    includeChk.checked = Boolean(getStoredValue(STORAGE_KEYS.includeVideos, false));
     includeChk.addEventListener('change', () => {
       setStoredValue(STORAGE_KEYS.includeVideos, includeChk.checked);
     });
