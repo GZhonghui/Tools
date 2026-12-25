@@ -2,14 +2,17 @@
 """检查一个目录下的各个 Git 仓库是否都已提交并同步到远端；Python 3.9+，仅使用标准库。
 
 运行前按需修改顶部 Config，再执行 python3 Git/check_repos.py。
-只检查指定目录的直接子目录，不递归。同时满足以下两项输出 Clean，否则输出具体问题：
-  1. 工作区和暂存区为空；未跟踪的文件算作未提交，被 .gitignore 忽略的文件不算。
-  2. 本地 HEAD 与远端对应分支的最新提交一致；领先、落后、分叉都算不一致。
+只检查指定目录的直接子目录，不递归。结果以表格输出，分为三级：
+  Unsynced  本地有未提交或未推送的内容；无法确认是否已同步时也算（不是仓库、没有远端、查询失败等）。
+  Behind    本地内容都已推送，只是远端有更新的提交，不太重要。
+  Clean     工作区和暂存区为空，且本地 HEAD 与远端对应分支的最新提交一致。
+Uncommitted 列是文件数，未跟踪的文件也算，被 .gitignore 忽略的不算；Unpushed 和 Behind 列是提交数。
+数字列中 - 表示没有，? 表示没能查到，1+ 表示至少 1 个但数量未知。
 对应分支取当前分支的上游；没有设置上游时，取 origin（或唯一的远端）上的同名分支。
 远端状态通过 git ls-remote 实时查询，不依赖上次 fetch 的结果，因此需要网络。
 全程只读：不执行 fetch、pull、push，不修改任何仓库。
 只检查当前分支，不检查其他本地分支和 stash。
-退出码 0：全部 Clean；1：至少一个子目录有问题；2：配置有误或缺少 git。
+退出码 0：没有 Unsynced 的子目录（可以有 Behind）；1：至少一个 Unsynced；2：配置有误或缺少 git。
 """
 
 from __future__ import annotations
@@ -19,12 +22,19 @@ import shutil
 import signal
 import subprocess
 import sys
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-SCRIPT_VERSION = "0.1.0"
+SCRIPT_VERSION = "0.4.0"
+
+# 输出只用英文，避免中文字体宽度不是英文的两倍时表格对不齐。
+# 三个级别，数值越大越重要；一个仓库有多个问题时取最重要的。
+CLEAN, BEHIND, UNSYNCED = 0, 1, 2
+LEVEL_NAMES = ("Clean", "Behind", "Unsynced")
+LEVEL_COLORS = (32, 33, 31)
 
 
 # ---- 配置：运行前按需修改 ----
@@ -42,7 +52,18 @@ CONFIG = Config()
 
 
 class CheckError(Exception):
-    """某个仓库无法完成检查；消息直接作为该仓库的问题输出。"""
+    """某个仓库无法完成检查；消息写入 Note 列，该仓库标为 Unsynced。"""
+
+
+@dataclass
+class Report:
+    """一个子目录的检查结果；数量为 "?" 表示没能查到。"""
+
+    level: int = CLEAN
+    uncommitted: str = "?"
+    ahead: str = "?"
+    behind: str = "?"
+    notes: list[str] = field(default_factory=list)
 
 
 def git_environment() -> dict[str, str]:
@@ -88,13 +109,13 @@ def run_git(
 def error_text(result: subprocess.CompletedProcess[str]) -> str:
     lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
     # ssh 和 git 的错误常有多行，第一行通常是真正的原因。
-    return lines[0] if lines else f"git 退出码 {result.returncode}"
+    return lines[0] if lines else f"git exited with {result.returncode}"
 
 
 def git_output(directory: Path, *arguments: str) -> str:
     result = run_git(directory, *arguments)
     if result.returncode != 0:
-        raise CheckError(f"git {arguments[0]} 失败：{error_text(result)}")
+        raise CheckError(f"git {arguments[0]} failed: {error_text(result)}")
     return result.stdout.strip()
 
 
@@ -108,23 +129,24 @@ def ensure_repository(directory: Path) -> None:
     result = run_git(directory, "rev-parse", "--is-inside-work-tree", "--show-prefix")
     if result.returncode != 0:
         if "not a git repository" in result.stderr:
-            raise CheckError("不是 Git 仓库")
-        raise CheckError(f"无法读取仓库：{error_text(result)}")
+            raise CheckError("not a git repository")
+        raise CheckError(f"cannot read repository: {error_text(result)}")
     lines = result.stdout.splitlines()
     if lines[0] != "true":
-        raise CheckError("裸仓库或 .git 目录，没有工作区")
+        raise CheckError("bare repository or .git directory, no worktree")
     # 前缀非空说明 git 向上找到了外层仓库，这个子目录本身不是仓库。
     if len(lines) > 1 and lines[1]:
-        raise CheckError("不是独立的 Git 仓库（属于上层目录的仓库）")
+        raise CheckError("not a repository itself, inside an outer one")
 
 
-def check_local(directory: Path) -> tuple[list[str], str, str]:
-    """返回（未提交的问题，HEAD 提交，当前分支）；没有提交或分支时对应空字符串。"""
+def check_local(directory: Path, report: Report) -> tuple[str, str]:
+    """统计未提交的文件，返回（HEAD 提交，当前分支）；没有提交或分支时对应空字符串。"""
+    # 未跟踪的目录逐个文件列出，这样得到的是文件数。
     output = git_output(
-        directory, "status", "--porcelain=v2", "--branch", "--untracked-files=normal"
+        directory, "status", "--porcelain=v2", "--branch", "--untracked-files=all"
     )
     head = branch = ""
-    staged = unstaged = untracked = conflicts = 0
+    uncommitted = conflicts = 0
     for line in output.splitlines():
         if line.startswith("# branch.oid "):
             value = line[len("# branch.oid "):]
@@ -132,25 +154,17 @@ def check_local(directory: Path) -> tuple[list[str], str, str]:
         elif line.startswith("# branch.head "):
             value = line[len("# branch.head "):]
             branch = "" if value == "(detached)" else value
-        elif line.startswith(("1 ", "2 ")):
-            # 第 3、4 个字符分别是暂存区和工作区的状态，"." 表示没有变化。
-            staged += line[2] != "."
-            unstaged += line[3] != "."
-        elif line.startswith("u "):
-            conflicts += 1
-        elif line.startswith("? "):
-            untracked += 1
+        elif line.startswith(("1 ", "2 ", "? ", "u ")):
+            # 每个文件一行：1 和 2 是已跟踪的改动，? 是未跟踪，u 是冲突。
+            uncommitted += 1
+            conflicts += line.startswith("u ")
 
-    problems = []
+    report.uncommitted = str(uncommitted)
+    if uncommitted:
+        report.level = UNSYNCED
     if conflicts:
-        problems.append(f"{conflicts} 个文件有未解决的冲突")
-    if staged:
-        problems.append(f"暂存区有 {staged} 个文件未提交")
-    if unstaged:
-        problems.append(f"工作区有 {unstaged} 个文件已修改")
-    if untracked:
-        problems.append(f"有 {untracked} 个未跟踪的文件或目录")
-    return problems, head, branch
+        report.notes.append(f"unresolved conflicts: {conflicts}")
+    return head, branch
 
 
 def find_remote_branch(directory: Path, branch: str) -> tuple[str, str]:
@@ -159,18 +173,18 @@ def find_remote_branch(directory: Path, branch: str) -> tuple[str, str]:
     reference = git_config(directory, f"branch.{branch}.merge")
     if remote and reference:
         if remote == ".":
-            raise CheckError(f"分支 {branch} 的上游是本地分支，没有对应的远端")
+            raise CheckError(f"upstream of {branch} is a local branch, no remote to compare")
         return remote, reference
 
     remotes = git_output(directory, "remote").splitlines()
     if not remotes:
-        raise CheckError("没有配置远端")
+        raise CheckError("no remote configured")
     if "origin" in remotes:
         remote = "origin"
     elif len(remotes) == 1:
         remote = remotes[0]
     else:
-        raise CheckError(f"分支 {branch} 没有设置上游，且有多个远端，无法确定和谁比较")
+        raise CheckError(f"{branch} has no upstream and there are multiple remotes")
     return remote, f"refs/heads/{branch}"
 
 
@@ -181,9 +195,9 @@ def query_remote_commit(directory: Path, remote: str, reference: str) -> str:
             directory, "ls-remote", remote, reference, timeout=CONFIG.remote_timeout
         )
     except subprocess.TimeoutExpired:
-        raise CheckError(f"查询远端 {remote} 超时（{CONFIG.remote_timeout:g} 秒）") from None
+        raise CheckError(f"querying {remote} timed out ({CONFIG.remote_timeout:g}s)") from None
     if result.returncode != 0:
-        raise CheckError(f"无法查询远端 {remote}：{error_text(result)}")
+        raise CheckError(f"cannot query {remote}: {error_text(result)}")
     for line in result.stdout.splitlines():
         commit, _, name = line.partition("\t")
         # ls-remote 按结尾匹配，可能带出其他 ref，这里要求完全相同。
@@ -192,12 +206,12 @@ def query_remote_commit(directory: Path, remote: str, reference: str) -> str:
     return ""
 
 
-def check_remote(directory: Path, head: str, branch: str) -> Optional[str]:
-    """HEAD 与远端一致时返回 None，否则返回问题描述。"""
+def check_remote(directory: Path, head: str, branch: str, report: Report) -> None:
+    """比较 HEAD 和远端分支的最新提交，填写未推送和落后的数量。"""
     if not branch:
-        return "HEAD 不在任何分支上（detached），无法和远端比较"
+        raise CheckError("detached HEAD, cannot compare with remote")
     if not head:
-        return f"分支 {branch} 还没有任何提交"
+        raise CheckError(f"no commits yet on {branch}")
 
     remote, reference = find_remote_branch(directory, branch)
     prefix = "refs/heads/"
@@ -205,57 +219,71 @@ def check_remote(directory: Path, head: str, branch: str) -> Optional[str]:
     label = f"{remote}/{short_name}"
 
     remote_commit = query_remote_commit(directory, remote, reference)
-    if not remote_commit:
-        return f"远端没有分支 {label}，本地分支 {branch} 未推送"
     if remote_commit == head:
-        return None
+        report.ahead = report.behind = "0"
+        return
 
-    exists = run_git(directory, "cat-file", "-e", f"{remote_commit}^{{commit}}")
-    if exists.returncode != 0:
-        # 远端提交还没有 fetch 到本地，算不出准确的落后数量。
-        message = f"{label} 有本地没有的提交（尚未 fetch）"
-        unpushed = int(
-            git_output(directory, "rev-list", "--count", "HEAD", "--not", f"--remotes={remote}")
-        )
-        return f"{message}，本地另有 {unpushed} 个提交未推送" if unpushed else message
-
-    ahead, behind = map(
-        int,
-        git_output(
+    if remote_commit and (
+        run_git(directory, "cat-file", "-e", f"{remote_commit}^{{commit}}").returncode == 0
+    ):
+        report.ahead, report.behind = git_output(
             directory, "rev-list", "--left-right", "--count", f"HEAD...{remote_commit}"
-        ).split(),
-    )
-    if ahead and behind:
-        return f"与 {label} 分叉：{ahead} 个提交未推送，落后 {behind} 个提交"
-    if ahead:
-        return f"领先 {label}：{ahead} 个提交未推送"
-    return f"落后 {label} {behind} 个提交"
+        ).split()
+    else:
+        # 远端没有这个分支，或者它的最新提交还没有 fetch 到本地，无法直接比较；
+        # 未推送的提交数按上次 fetch 的记录计算。
+        report.ahead = git_output(
+            directory, "rev-list", "--count", "HEAD", "--not", f"--remotes={remote}"
+        )
+        if not remote_commit:
+            report.behind = "0"
+            raise CheckError(f"branch not on remote: {label}")
+        report.behind = "1+"
+        report.notes.append(f"{label} has new commits, not fetched yet")
+
+    if report.ahead != "0":
+        report.level = UNSYNCED
+    elif report.behind != "0":
+        report.level = max(report.level, BEHIND)
 
 
-def check_directory(directory: Path) -> list[str]:
-    """返回该子目录的全部问题；空列表表示 Clean。"""
-    problems: list[str] = []
+def check_directory(directory: Path) -> Report:
+    report = Report()
     try:
         ensure_repository(directory)
-        problems, head, branch = check_local(directory)
-        remote_problem = check_remote(directory, head, branch)
-        if remote_problem:
-            problems.append(remote_problem)
+        head, branch = check_local(directory, report)
+        check_remote(directory, head, branch, report)
     except CheckError as exc:
-        problems.append(str(exc))
+        report.level = UNSYNCED
+        report.notes.append(str(exc))
     except OSError as exc:
-        problems.append(f"无法检查：{exc}")
-    return problems
+        report.level = UNSYNCED
+        report.notes.append(f"check failed: {exc}")
+    return report
+
+
+def display_width(text: str) -> int:
+    """终端显示宽度，中文等全角字符占两列。"""
+    return sum(2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in text)
+
+
+def pad(text: str, width: int) -> str:
+    return text + " " * (width - display_width(text))
+
+
+def cell(count: str) -> str:
+    """数字列的内容：0 显示为 -，让有问题的数字更显眼。"""
+    return "-" if count == "0" else count
 
 
 def list_subdirectories() -> list[Path]:
     if CONFIG.workers < 1:
-        raise ValueError("workers 必须大于等于 1")
+        raise ValueError("workers must be at least 1")
     if CONFIG.remote_timeout <= 0:
-        raise ValueError("remote_timeout 必须大于 0")
+        raise ValueError("remote_timeout must be greater than 0")
     root = CONFIG.root_directory.expanduser()
     if not root.is_dir():
-        raise ValueError(f"root_directory 不是目录或不存在：{root}")
+        raise ValueError(f"root_directory is not a directory: {root}")
     return sorted(
         (path for path in root.iterdir() if path.is_dir()),
         key=lambda path: path.name.casefold(),
@@ -264,34 +292,49 @@ def list_subdirectories() -> list[Path]:
 
 def main() -> int:
     if len(sys.argv) > 1:
-        print("本脚本不接受命令行参数，请修改脚本顶部的 Config。", file=sys.stderr)
+        print("This script takes no arguments; edit Config at the top of the file.", file=sys.stderr)
         return 2
     if shutil.which("git") is None:
-        print("找不到命令：git", file=sys.stderr)
+        print("command not found: git", file=sys.stderr)
         return 2
     try:
         directories = list_subdirectories()
     except (ValueError, OSError) as exc:
-        print(f"配置有误：{exc}", file=sys.stderr)
+        print(f"invalid config: {exc}", file=sys.stderr)
         return 2
 
-    clean = 0
+    name_width = max([4, *(display_width(path.name) for path in directories)])
+    print(f"{pad('Repo', name_width)}  Status    Uncommitted  Unpushed  Behind  Note")
+    print(f"{'-' * name_width}  --------  -----------  --------  ------  ----", flush=True)
+
+    counts = [0, 0, 0]
     executor = ThreadPoolExecutor(max_workers=CONFIG.workers)
     try:
         # map 按目录顺序返回结果，输出顺序固定。
-        for directory, problems in zip(
+        for directory, report in zip(
             directories, executor.map(check_directory, directories)
         ):
-            clean += not problems
-            print(f"{directory.name}: {'；'.join(problems) or 'Clean'}", flush=True)
+            counts[report.level] += 1
+            status = f"{LEVEL_NAMES[report.level]:<8}"
+            # 只在终端里上色，重定向到文件时保持纯文本。
+            if sys.stdout.isatty():
+                status = f"\033[{LEVEL_COLORS[report.level]}m{status}\033[0m"
+            print(
+                f"{pad(directory.name, name_width)}  {status}  {cell(report.uncommitted):>11}"
+                f"  {cell(report.ahead):>8}  {cell(report.behind):>6}  {'; '.join(report.notes)}",
+                flush=True,
+            )
     except KeyboardInterrupt:
-        print("\n已中断", file=sys.stderr, flush=True)
+        print("\ninterrupted", file=sys.stderr, flush=True)
         # 直接退出，不等待其他线程里的网络查询。
         os._exit(130)
     executor.shutdown()
 
-    print(f"\n共 {len(directories)} 个子目录：{clean} 个 Clean，{len(directories) - clean} 个有问题")
-    return 0 if clean == len(directories) else 1
+    print(
+        f"\n{len(directories)} directories: {counts[UNSYNCED]} unsynced, "
+        f"{counts[BEHIND]} behind, {counts[CLEAN]} clean"
+    )
+    return 1 if counts[UNSYNCED] else 0
 
 
 if __name__ == "__main__":
