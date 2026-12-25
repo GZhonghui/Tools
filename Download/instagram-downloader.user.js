@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Instagram 帖子与主页批量下载器
 // @namespace    local.instagram-downloader
-// @version      1.2.0
-// @description  在 Instagram 用户主页批量下载全部普通帖子，在帖子页面下载当前帖子；支持开关“包含视频”与“包含协作者帖子（非原作者）”，统一命名为 用户名_帖子数字ID_01.ext
+// @version      1.3.0
+// @description  在 Instagram 用户主页批量下载全部普通帖子，在帖子页面下载当前帖子；支持开关“包含视频”与“包含协作者帖子（非原作者）”；支持只导出文件名清单，以及导入已下载清单做增量下载；统一命名为 用户名_帖子数字ID_01.ext
 // @author       GZhonghui
 // @homepageURL  https://github.com/GZhonghui/Tools
 // @match        https://www.instagram.com/*
@@ -31,6 +31,7 @@
     pageDelayMs: 'ig_dl_page_delay_ms',
     fileDelayMs: 'ig_dl_file_delay_ms',
     minimized: 'ig_dl_minimized',
+    skipListMode: 'ig_dl_skip_list_mode', // 'strict' | 'loose'
   };
 
   const DEFAULT_IG_APP_ID = '936619743392459';
@@ -65,26 +66,45 @@
   const COOLDOWN_BASE_MS = 5000;
   const COOLDOWN_JITTER_MS = 3000;
 
+  // 单独补查一个帖子的详情失败后，最多再重试几次
+  const DETAIL_MAX_RETRIES = 2;
+
+  function createEmptyStats() {
+    return {
+      postsScanned: 0,
+      postsMatched: 0,
+      postsFailed: 0,         // 补查详情后仍拿不到媒体列表的帖子
+      postsSkippedReels: 0,   // Reels 始终不下载，与“包含视频”开关无关
+      postsSkippedCollab: 0,  // 当前账号只是协作者，不是原作者
+      postsSkippedByList: 0,  // 宽松模式：帖子 ID 已在清单中
+      postsLookedUp: 0,       // 列表信息不全，单独访问补查过的帖子
+      filesDownloaded: 0,
+      filesListed: 0,         // 仅导出：已列出的文件名数量
+      filesSkippedVideo: 0,   // 未勾选“包含视频”
+      filesSkippedByList: 0,  // 严格模式：文件名已在清单中
+      filesFailed: 0,
+    };
+  }
+
+  // 从本地 txt 导入的已下载清单；只保存在内存里，刷新页面后需要重新导入
+  // { fileName, names: Set<文件名>, postIds: Set<帖子数字ID> }
+  let skipList = null;
+  let skipListError = '';
+
   // 下载任务控制状态
   const taskState = {
     running: false,
     paused: false,
     aborted: false,
     mode: null, // 'post' | 'profile'
+    action: 'download', // 'download' | 'export'
     targetLabel: '',
     progress: {
       current: 0,
       total: 0,   // 0 表示总数未知
       unit: '帖', // '帖' | '文件'
     },
-    stats: {
-      postsScanned: 0,
-      postsMatched: 0,
-      postsSkippedCollab: 0,
-      filesDownloaded: 0,
-      filesSkipped: 0,
-      filesFailed: 0,
-    },
+    stats: createEmptyStats(),
     statusText: '就绪',
     detailText: '',
   };
@@ -255,7 +275,8 @@
     return { type: 'other' };
   }
 
-  function inferExtension(url, mediaType, contentType = '') {
+  /** 只看直链路径就能确定的后缀名；路径里没有已知后缀时返回空串 */
+  function extensionFromUrl(url) {
     try {
       const pathname = new URL(url).pathname.toLowerCase();
       if (pathname.endsWith('.mp4') || pathname.endsWith('.m4v')) return 'mp4';
@@ -265,6 +286,12 @@
       if (pathname.endsWith('.heic')) return 'heic';
       if (pathname.endsWith('.jpg') || pathname.endsWith('.jpeg')) return 'jpg';
     } catch (_) {}
+    return '';
+  }
+
+  function inferExtension(url, mediaType, contentType = '') {
+    const urlExt = extensionFromUrl(url);
+    if (urlExt) return urlExt;
 
     const ct = (contentType || '').toLowerCase();
     if (ct.includes('video/mp4')) return 'mp4';
@@ -488,7 +515,70 @@
   function buildFilename(username, pk, index, ext) {
     const safeUser = sanitizeFilenamePart(username);
     const numStr = String(index).padStart(2, '0');
-    return `${safeUser}_${pk}_${numStr}.${ext}`;
+    return `${safeUser}_${pk}_${numStr}${ext ? `.${ext}` : ''}`;
+  }
+
+  /** 下载前就能确定的后缀名；确定不了时返回空串。缺直链的只会是视频，固定为 mp4 */
+  function knownExtension(item) {
+    return item.missingUrl ? item.ext : extensionFromUrl(item.url);
+  }
+
+  /** 按“包含视频”开关筛出帖子里真正要下载的媒体（下载与导出共用，保证两边一致） */
+  function selectTargetItems(post, includeVideos) {
+    return includeVideos ? post.items : post.items.filter((it) => it.type !== 'video');
+  }
+
+  // =========================
+  // 已下载清单（导入 txt，用于增量下载）
+  // =========================
+  /**
+   * 从任意文本中提取文件名与帖子 ID。
+   * 文本可能来自 ls / ls -l / tree / find 等命令，因此不按行解析，而是按“文件名字符”切词，
+   * 这样树形线条、路径、引号、权限和大小等内容都会被自然隔开。
+   */
+  function parseSkipListText(rawText) {
+    // 去掉终端颜色控制符，否则会和文件名粘在一起（如 tree -C、ls --color=always）
+    const text = rawText.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+
+    // 必须整个词完全符合命名格式，xxx_01.jpg.crdownload 之类的未完成文件不算
+    const names = new Set();
+    for (const token of text.match(/[\p{L}\p{M}\p{N}._-]+/gu) || []) {
+      const name = token.replace(/^-+/, '');
+      if (/^.+_\d+_\d{2,}\.[A-Za-z0-9]+$/.test(name)) names.add(name);
+    }
+
+    // 帖子 ID：文件名中的 _ID_01，或单独出现的长数字（位数下限用来排除 ls -l 的文件大小、日期等）
+    const postIds = new Set();
+    for (const m of text.matchAll(/_(\d+)_\d{2}(?!\d)|\d{15,}/g)) {
+      postIds.add(m[1] || m[0]);
+    }
+    return { names, postIds };
+  }
+
+  async function importSkipListFile(file) {
+    skipList = null;
+    skipListError = '';
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      // Windows PowerShell 的 ls > a.txt 默认写成 UTF-16
+      let encoding = 'utf-8';
+      if (bytes[0] === 0xff && bytes[1] === 0xfe) encoding = 'utf-16le';
+      else if (bytes[0] === 0xfe && bytes[1] === 0xff) encoding = 'utf-16be';
+
+      const parsed = parseSkipListText(new TextDecoder(encoding).decode(bytes));
+      if (parsed.names.size === 0 && parsed.postIds.size === 0) {
+        skipListError = `${file.name} 中没有识别到文件名或帖子 ID，未导入`;
+      } else {
+        skipList = { fileName: file.name, ...parsed };
+      }
+    } catch (err) {
+      skipListError = `读取 ${file.name} 失败: ${err.message || err}`;
+    }
+    renderPanel();
+  }
+
+  function getSkipListMode() {
+    return getStoredValue(STORAGE_KEYS.skipListMode, 'strict') === 'loose' ? 'loose' : 'strict';
   }
 
   // =========================
@@ -1537,26 +1627,27 @@
   // =========================
   // 文件下载层（GM_xmlhttpRequest Blob -> 精确自定义文件名）
   // =========================
-  function fetchMediaBlob(url) {
+  /** method 为 HEAD 时只取响应头（用于确认后缀名），不下载内容 */
+  function fetchMediaBlob(url, method = 'GET') {
     return new Promise((resolve, reject) => {
       if (typeof GM_xmlhttpRequest !== 'function') {
         reject(new Error('当前环境缺少 GM_xmlhttpRequest 权限'));
         return;
       }
       GM_xmlhttpRequest({
-        method: 'GET',
+        method,
         url,
         responseType: 'blob',
         headers: {
           Referer: 'https://www.instagram.com/',
         },
         onload: (res) => {
-          if (res.status >= 200 && res.status < 300 && res.response) {
+          if (res.status >= 200 && res.status < 300 && (res.response || method === 'HEAD')) {
             const headersStr = res.responseHeaders || '';
             const ctMatch = headersStr.match(/content-type:\s*([^\r\n;]+)/i);
             resolve({
               blob: res.response,
-              contentType: ctMatch ? ctMatch[1].trim() : res.response.type || '',
+              contentType: ctMatch ? ctMatch[1].trim() : res.response?.type || '',
             });
           } else {
             reject(new Error(`媒体下载失败 (HTTP ${res.status})`));
@@ -1581,7 +1672,8 @@
     setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
   }
 
-  async function downloadMediaFile(mediaItem, username, pk, retryCount = 0) {
+  /** 返回保存的文件名；若拿到真实后缀后发现文件名已在 skipNames 中，则不保存并返回 null */
+  async function downloadMediaFile(mediaItem, username, pk, skipNames = null, retryCount = 0) {
     if (taskState.aborted) throw new AbortError();
     if (!mediaItem.url) {
       throw new Error('缺少媒体直链');
@@ -1590,13 +1682,14 @@
       const { blob, contentType } = await fetchMediaBlob(mediaItem.url);
       const ext = inferExtension(mediaItem.url, mediaItem.type, contentType);
       const filename = buildFilename(username, pk, mediaItem.index, ext);
+      if (skipNames?.has(filename)) return null;
       triggerBlobDownload(blob, filename);
       return filename;
     } catch (err) {
       if (err instanceof AbortError) throw err;
       if (retryCount < 2) {
         await cancellableSleep(1500 * (retryCount + 1));
-        return downloadMediaFile(mediaItem, username, pk, retryCount + 1);
+        return downloadMediaFile(mediaItem, username, pk, skipNames, retryCount + 1);
       }
       throw err;
     }
@@ -1605,25 +1698,19 @@
   // =========================
   // 下载主流程：单帖子 & 用户主页批量
   // =========================
-  function resetTaskState(mode, targetLabel) {
+  function resetTaskState(mode, targetLabel, action = 'download') {
     taskState.running = true;
     taskState.paused = false;
     taskState.aborted = false;
     taskState.mode = mode;
+    taskState.action = action;
     taskState.targetLabel = targetLabel;
     taskState.progress = {
       current: 0,
       total: 0,
       unit: mode === 'post' ? '文件' : '帖',
     };
-    taskState.stats = {
-      postsScanned: 0,
-      postsMatched: 0,
-      postsSkippedCollab: 0,
-      filesDownloaded: 0,
-      filesSkipped: 0,
-      filesFailed: 0,
-    };
+    taskState.stats = createEmptyStats();
     taskState.statusText = '准备开始...';
     taskState.detailText = '';
     renderPanel();
@@ -1637,13 +1724,13 @@
     renderPanel();
   }
 
-  async function downloadPostItems(post, includeVideos, fileDelayMs, trackFileProgress = false) {
-    const targetItems = includeVideos
-      ? post.items
-      : post.items.filter((it) => it.type !== 'video');
-
-    const skippedCount = post.items.length - targetItems.length;
-    taskState.stats.filesSkipped += skippedCount;
+  /**
+   * @param {Set<string>|null} skipNames 严格模式下的已有文件名集合，命中则跳过该文件
+   */
+  async function downloadPostItems(post, includeVideos, fileDelayMs, trackFileProgress = false, skipNames = null) {
+    const targetItems = selectTargetItems(post, includeVideos);
+    const skippedVideos = post.items.length - targetItems.length;
+    taskState.stats.filesSkippedVideo += skippedVideos;
 
     if (trackFileProgress) {
       taskState.progress.current = 0;
@@ -1653,7 +1740,8 @@
     }
 
     if (targetItems.length === 0) {
-      return { downloaded: 0, skipped: skippedCount, failed: 0 };
+      updateStatus('跳过视频帖（未勾选“包含视频”）', `帖子 ID: ${post.pk}`);
+      return { downloaded: 0, skippedVideos, failed: 0 };
     }
 
     let downloaded = 0;
@@ -1666,11 +1754,20 @@
       if (taskState.aborted) throw new AbortError();
 
       const previewName = buildFilename(post.username, post.pk, item.index, item.ext);
+      if (skipNames?.has(buildFilename(post.username, post.pk, item.index, knownExtension(item)))) {
+        taskState.stats.filesSkippedByList++;
+        updateStatus(`跳过清单中已有的文件: ${previewName}`, `帖子 ID: ${post.pk}`);
+        continue;
+      }
       updateStatus(`正在下载: ${previewName}`, `帖子 ID: ${post.pk}`);
       try {
-        await downloadMediaFile(item, post.username, post.pk);
-        downloaded++;
-        taskState.stats.filesDownloaded++;
+        const saved = await downloadMediaFile(item, post.username, post.pk, skipNames);
+        if (saved) {
+          downloaded++;
+          taskState.stats.filesDownloaded++;
+        } else {
+          taskState.stats.filesSkippedByList++;
+        }
       } catch (err) {
         if (err instanceof AbortError) throw err;
         failed++;
@@ -1686,7 +1783,7 @@
         await cancellableSleep(fileDelayMs + jitter);
       }
     }
-    return { downloaded, skipped: skippedCount, failed };
+    return { downloaded, skippedVideos, failed };
   }
 
   async function runSinglePostDownload(shortcode, usernameHint) {
@@ -1706,7 +1803,7 @@
       }
 
       const res = await downloadPostItems(post, includeVideos, fileDelayMs, true);
-      if (res.downloaded === 0 && res.skipped > 0 && !includeVideos) {
+      if (res.downloaded === 0 && res.failed === 0 && res.skippedVideos > 0) {
         updateStatus('该帖子仅包含视频，请勾选“包含视频”后再下载');
       } else if (res.failed > 0) {
         updateStatus(`完成（成功 ${res.downloaded}，失败 ${res.failed}）`);
@@ -1727,92 +1824,184 @@
     }
   }
 
+  function recordCollabSkip(post) {
+    taskState.stats.postsSkippedCollab++;
+    updateStatus(
+      `跳过协作者帖（原作者 @${post.authorUsername || post.username}）`,
+      `帖子 ID: ${post.pk}`
+    );
+  }
+
+  /** 列表数据里没有作者信息，无法判断当前账号是不是原作者 */
+  function isAuthorUnknown(post, profileUid) {
+    return !post.authorUsername && !(post.authorId && profileUid);
+  }
+
+  /** 未勾选“包含协作者帖子”、帖子里又有要下载的内容时，必须知道原作者是谁 */
+  function needsAuthorLookup(post, profileUid, { includeVideos, includeCollabPosts }) {
+    return (
+      !includeCollabPosts &&
+      isAuthorUnknown(post, profileUid) &&
+      (post.items.length === 0 || post.needsDetail || selectTargetItems(post, includeVideos).length > 0)
+    );
+  }
+
+  /** 单独访问一个帖子，补全列表里缺少的媒体与作者信息；失败会重试，最终仍失败时 post 保持原样 */
+  async function completePostDetail(post, username) {
+    if (!post.shortcode) return;
+    taskState.stats.postsLookedUp++;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const retryLabel = attempt > 0 ? `（重试 ${attempt}/${DETAIL_MAX_RETRIES}）` : '';
+        updateStatus(`正在补查帖子详情: ${post.shortcode}${retryLabel}`, `帖子 ID: ${post.pk}`);
+        const detailed = await fetchSinglePost(post.shortcode, username);
+        if (detailed.items.length > 0) post.items = detailed.items;
+        if (detailed.authorUsername) post.authorUsername = detailed.authorUsername;
+        if (detailed.authorId) post.authorId = detailed.authorId;
+        post.username = detailed.username || post.username;
+        await cancellableSleep(450);
+        return;
+      } catch (err) {
+        if (err instanceof AbortError) throw err;
+        if (attempt >= DETAIL_MAX_RETRIES) {
+          console.warn(`[IG-DL] 补查帖子 ${post.shortcode} (ID ${post.pk}) 详情失败:`, err.message);
+          return;
+        }
+        await cancellableSleep(1500 * (attempt + 1));
+      }
+    }
+  }
+
+  function coolDown(detailText) {
+    const coolMs = COOLDOWN_BASE_MS + Math.floor(Math.random() * COOLDOWN_JITTER_MS);
+    return sleepWithCountdown(coolMs, '防风控阶段冷却中', detailText);
+  }
+
+  /**
+   * 异步生成器：遍历主页帖子，完成去重、数量上限、Reels 与协作者过滤（下载与导出共用）
+   * 只使用列表数据，不会逐帖请求；产出 { post, profileUid }
+   */
+  async function* iterateEligiblePosts(username, { pageDelayMs, includeCollabPosts, maxPostsLimit }) {
+    const lowerProfileUser = username.toLowerCase();
+    const seenPostPks = new Set(); // 去重（防止置顶帖或翻页重叠重复处理）
+    const reachedLimit = () => maxPostsLimit > 0 && taskState.stats.postsScanned >= maxPostsLimit;
+
+    // 先获取用户总帖子数与用户 ID，用于进度条展示及协作者帖子判定兜底
+    updateStatus(`正在获取 @${username} 的帖子总数...`);
+    let profileTotalPosts = 0;
+    let profileUserId = '';
+    try {
+      const meta = await fetchUserProfileMeta(username);
+      profileTotalPosts = meta.postCount || 0;
+      profileUserId = meta.userId || '';
+    } catch (metaErr) {
+      if (metaErr instanceof AbortError) throw metaErr;
+      console.warn('[IG-DL] 获取总帖子数失败，将按动态计数显示进度:', metaErr.message);
+    }
+
+    taskState.progress.current = 0;
+    taskState.progress.total =
+      maxPostsLimit > 0
+        ? profileTotalPosts > 0
+          ? Math.min(profileTotalPosts, maxPostsLimit)
+          : maxPostsLimit
+        : profileTotalPosts;
+    taskState.progress.unit = '帖';
+    renderPanel();
+
+    for await (const rawItem of iterateUserPosts(username, pageDelayMs)) {
+      if (taskState.aborted) throw new AbortError();
+
+      const post = rawItem?.__fromDomOnly
+        ? {
+            pk: rawItem.pk || shortcodeToMediaId(rawItem.code),
+            shortcode: rawItem.code,
+            username,
+            authorUsername: '',
+            authorId: '',
+            items: [],
+            needsDetail: true,
+          }
+        : extractPostMedia(rawItem, username);
+      if (!post || !post.pk) continue;
+      if (seenPostPks.has(post.pk)) continue;
+      seenPostPks.add(post.pk);
+
+      if (reachedLimit()) break;
+
+      taskState.stats.postsScanned++;
+      taskState.progress.current = taskState.stats.postsScanned;
+      if (taskState.progress.total > 0 && taskState.progress.current > taskState.progress.total) {
+        taskState.progress.total = taskState.progress.current;
+      }
+      renderPanel();
+
+      const profileUid =
+        profileUserId || runtimeState.userIdByUsername.get(lowerProfileUser) || '';
+
+      if (rawItem?.product_type === 'clips') {
+        // 仅处理普通帖子，跳过 Reels (clips)
+        taskState.stats.postsSkippedReels++;
+        updateStatus('跳过 Reels', `帖子 ID: ${post.pk}`);
+      } else if (!includeCollabPosts && isNonOriginalAuthorPost(post, username, profileUid)) {
+        // 未勾选“包含协作者帖子”时，跳过非当前用户主发的共创帖子
+        recordCollabSkip(post);
+      } else {
+        yield { post, profileUid };
+      }
+
+      // 达到上限后立即结束，避免多翻一页
+      if (reachedLimit()) break;
+    }
+
+    // 正常跑完所有帖子时对齐总数为实际数量，使进度条走到 100%
+    if (taskState.stats.postsScanned > 0) {
+      taskState.progress.current = taskState.stats.postsScanned;
+      taskState.progress.total = taskState.stats.postsScanned;
+    }
+  }
+
+  function readProfileTaskOptions(maxPostsLimit) {
+    return {
+      includeVideos: Boolean(getStoredValue(STORAGE_KEYS.includeVideos, true)),
+      includeCollabPosts: Boolean(getStoredValue(STORAGE_KEYS.includeCollabPosts, false)),
+      pageDelayMs: Math.max(500, Number(getStoredValue(STORAGE_KEYS.pageDelayMs, 1500)) || 1500),
+      maxPostsLimit,
+    };
+  }
+
   async function runProfileBatchDownload(username, maxPostsLimit) {
     if (taskState.running) return;
-    const includeVideos = Boolean(getStoredValue(STORAGE_KEYS.includeVideos, true));
-    const includeCollabPosts = Boolean(getStoredValue(STORAGE_KEYS.includeCollabPosts, false));
-    const pageDelayMs = Math.max(500, Number(getStoredValue(STORAGE_KEYS.pageDelayMs, 1500)) || 1500);
+    const options = readProfileTaskOptions(maxPostsLimit);
+    const { includeVideos, includeCollabPosts } = options;
     const fileDelayMs = Math.max(200, Number(getStoredValue(STORAGE_KEYS.fileDelayMs, 450)) || 450);
-    const lowerProfileUser = username.toLowerCase();
+    const skipMode = getSkipListMode();
+    const skipPostIds = skipList && skipMode === 'loose' ? skipList.postIds : null;
+    const skipNames = skipList && skipMode === 'strict' ? skipList.names : null;
 
     resetTaskState('profile', `@${username}`);
-    const seenPostPks = new Set(); // 去重（防止置顶帖或翻页重叠重复下载）
     let postsSinceCooldown = 0;
     let filesSinceCooldown = 0;
 
     try {
-      // 先获取用户总帖子数与用户 ID，用于进度条展示及协作者帖子判定兜底
-      updateStatus(`正在获取 @${username} 的帖子总数...`);
-      let profileTotalPosts = 0;
-      let profileUserId = '';
-      try {
-        const meta = await fetchUserProfileMeta(username);
-        profileTotalPosts = meta.postCount || 0;
-        profileUserId = meta.userId || '';
-      } catch (metaErr) {
-        if (metaErr instanceof AbortError) throw metaErr;
-        console.warn('[IG-DL] 获取总帖子数失败，将按动态计数显示进度:', metaErr.message);
-      }
-
-      const targetTotal =
-        maxPostsLimit > 0
-          ? profileTotalPosts > 0
-            ? Math.min(profileTotalPosts, maxPostsLimit)
-            : maxPostsLimit
-          : profileTotalPosts;
-
-      taskState.progress.current = 0;
-      taskState.progress.total = targetTotal;
-      taskState.progress.unit = '帖';
-      renderPanel();
-
-      for await (const rawItem of iterateUserPosts(username, pageDelayMs)) {
-        if (taskState.aborted) throw new AbortError();
-
-        const post = rawItem?.__fromDomOnly
-          ? {
-              pk: rawItem.pk || shortcodeToMediaId(rawItem.code),
-              shortcode: rawItem.code,
-              username,
-              authorUsername: '',
-              authorId: '',
-              items: [],
-              needsDetail: true,
-            }
-          : extractPostMedia(rawItem, username);
-        if (!post || !post.pk) continue;
-        if (seenPostPks.has(post.pk)) continue;
-        seenPostPks.add(post.pk);
-
-        // 限制最大帖子数（如果用户填写了上限）
-        if (maxPostsLimit > 0 && taskState.stats.postsScanned >= maxPostsLimit) {
-          break;
-        }
-
-        taskState.stats.postsScanned++;
-        taskState.progress.current = taskState.stats.postsScanned;
-        if (taskState.progress.total > 0 && taskState.progress.current > taskState.progress.total) {
-          taskState.progress.total = taskState.progress.current;
-        }
-        renderPanel();
-
-        // 仅下载普通帖子，跳过 Reels (clips)
-        if (rawItem?.product_type === 'clips') {
-          taskState.stats.filesSkipped++;
-          renderPanel();
+      for await (const { post, profileUid } of iterateEligiblePosts(username, options)) {
+        // 宽松模式：清单里有这个帖子 ID 就整帖跳过（放在补查详情之前，省掉请求）
+        if (skipPostIds?.has(post.pk)) {
+          taskState.stats.postsSkippedByList++;
+          updateStatus('跳过清单中已有的帖子', `帖子 ID: ${post.pk}`);
           continue;
         }
 
-        const currentProfileUid =
-          profileUserId || runtimeState.userIdByUsername.get(lowerProfileUser) || '';
-
-        // 未勾选“包含协作者帖子”时，跳过非当前用户主发的共创帖子
-        if (!includeCollabPosts && isNonOriginalAuthorPost(post, username, currentProfileUid)) {
-          taskState.stats.postsSkippedCollab++;
-          updateStatus(
-            `跳过协作者帖（原作者 @${post.authorUsername || post.username}）`,
-            `帖子 ID: ${post.pk}`
+        // 严格模式：仅凭列表数据就能确认要下载的文件全部在清单里，同样不必补查详情
+        const plannedItems = selectTargetItems(post, includeVideos);
+        const allInSkipList =
+          skipNames !== null &&
+          plannedItems.length > 0 &&
+          plannedItems.every((it) =>
+            skipNames.has(buildFilename(post.username, post.pk, it.index, knownExtension(it)))
           );
+        if (allInSkipList) {
+          await downloadPostItems(post, includeVideos, fileDelayMs, false, skipNames);
           continue;
         }
 
@@ -1822,60 +2011,28 @@
           post.items.length > 0 &&
           post.items.every((it) => it.type === 'video' && it.missingUrl);
 
-        const hasDownloadableCandidate =
-          includeVideos ||
-          post.needsDetail ||
-          post.items.length === 0 ||
-          post.items.some((it) => it.type !== 'video');
-
-        const needsAuthorDetail =
-          !includeCollabPosts &&
-          hasDownloadableCandidate &&
-          !post.authorUsername &&
-          !(post.authorId && currentProfileUid);
-
         if (
-          (post.needsDetail || post.items.length === 0 || needsAuthorDetail) &&
-          !onlyMissingSkippedVideo &&
-          post.shortcode
+          (post.needsDetail ||
+            post.items.length === 0 ||
+            needsAuthorLookup(post, profileUid, options)) &&
+          !onlyMissingSkippedVideo
         ) {
-          try {
-            updateStatus(`正在补查帖子详情: ${post.shortcode}`, `帖子 ID: ${post.pk}`);
-            const detailed = await fetchSinglePost(post.shortcode, username);
-            if (detailed) {
-              if (detailed.items.length > 0) {
-                post.items = detailed.items;
-              }
-              if (detailed.authorUsername) {
-                post.authorUsername = detailed.authorUsername;
-              }
-              if (detailed.authorId) {
-                post.authorId = detailed.authorId;
-              }
-              post.username = detailed.username || post.username;
-            }
-            await cancellableSleep(450);
-          } catch (detailErr) {
-            if (detailErr instanceof AbortError) throw detailErr;
-            console.warn(`[IG-DL] 补查帖子 ${post.shortcode} 详情失败:`, detailErr.message);
-          }
+          await completePostDetail(post, username);
         }
 
         // 补查详情后再次校验是否为非原作者的协作者帖子（如 DOM 兜底路径）
-        if (!includeCollabPosts && isNonOriginalAuthorPost(post, username, currentProfileUid)) {
-          taskState.stats.postsSkippedCollab++;
-          updateStatus(
-            `跳过协作者帖（原作者 @${post.authorUsername || post.username}）`,
-            `帖子 ID: ${post.pk}`
-          );
+        if (!includeCollabPosts && isNonOriginalAuthorPost(post, username, profileUid)) {
+          recordCollabSkip(post);
           continue;
         }
 
         let downloadedInPost = 0;
         if (post.items.length > 0) {
           taskState.stats.postsMatched++;
-          const postRes = await downloadPostItems(post, includeVideos, fileDelayMs, false);
+          const postRes = await downloadPostItems(post, includeVideos, fileDelayMs, false, skipNames);
           downloadedInPost = postRes.downloaded;
+        } else {
+          taskState.stats.postsFailed++;
         }
 
         postsSinceCooldown++;
@@ -1884,17 +2041,14 @@
 
         // 达到上限后不再做多余冷却等待
         if (maxPostsLimit > 0 && taskState.stats.postsScanned >= maxPostsLimit) {
-          break;
+          continue;
         }
 
         // 长任务阶段性防风控冷却：每处理 25 条帖子或每下载 50 个文件自动休息 5~8 秒
         if (postsSinceCooldown >= COOLDOWN_EVERY_POSTS || filesSinceCooldown >= COOLDOWN_EVERY_FILES) {
-          const coolMs = COOLDOWN_BASE_MS + Math.floor(Math.random() * COOLDOWN_JITTER_MS);
           postsSinceCooldown = 0;
           filesSinceCooldown = 0;
-          await sleepWithCountdown(
-            coolMs,
-            '防风控阶段冷却中',
+          await coolDown(
             `已处理 ${taskState.stats.postsScanned} 帖 / 已下 ${taskState.stats.filesDownloaded} 文件`
           );
         } else if (downloadedInPost > 0) {
@@ -1903,21 +2057,11 @@
         }
       }
 
-      // 正常跑完所有帖子时对齐总数为实际数量，使进度条走到 100%
-      if (taskState.stats.postsScanned > 0) {
-        taskState.progress.current = taskState.stats.postsScanned;
-        taskState.progress.total = taskState.stats.postsScanned;
-      }
-
-      const { postsScanned, postsSkippedCollab, filesDownloaded, filesSkipped, filesFailed } = taskState.stats;
-      const summaryParts = [];
-      if (postsSkippedCollab > 0) summaryParts.push(`跳过协作者帖 ${postsSkippedCollab} 条`);
-      if (filesSkipped > 0) summaryParts.push(`跳过 ${filesSkipped} 个（视频/Reels）`);
-      if (filesFailed > 0) summaryParts.push(`失败 ${filesFailed} 个`);
-      updateStatus(
-        `批量下载完成！帖子 ${postsScanned} 条，文件 ${filesDownloaded} 个`,
-        summaryParts.length > 0 ? summaryParts.join('，') : '全部成功'
-      );
+      // 跳过原因与数量统一在统计栏里逐行显示，这里只说明成败
+      const { postsScanned, postsFailed, filesDownloaded, filesFailed } = taskState.stats;
+      let detail = filesDownloaded > 0 ? '全部成功' : '没有需要下载的文件';
+      if (filesFailed > 0 || postsFailed > 0) detail = '有失败项，详情见浏览器控制台';
+      updateStatus(`批量下载完成！帖子 ${postsScanned} 条，文件 ${filesDownloaded} 个`, detail);
     } catch (err) {
       if (err instanceof AbortError) {
         updateStatus(
@@ -1926,6 +2070,101 @@
       } else {
         console.error('[IG-DL] 批量下载出错:', err);
         updateStatus(`出错: ${err.message || err}`);
+      }
+    } finally {
+      taskState.running = false;
+      taskState.paused = false;
+      renderPanel();
+    }
+  }
+
+  /** 导出用：直链路径里没有后缀时，只请求响应头来确认，规则与实际下载一致 */
+  async function resolveExtension(item) {
+    const ext = knownExtension(item);
+    if (ext) return ext;
+    try {
+      const { contentType } = await fetchMediaBlob(item.url, 'HEAD');
+      return inferExtension(item.url, item.type, contentType);
+    } catch (err) {
+      console.warn('[IG-DL] 无法确认后缀名，按默认处理:', item.url, err.message);
+      return inferExtension(item.url, item.type);
+    }
+  }
+
+  /**
+   * 把一个帖子预计下载的文件名追加到 lines，每行格式固定为 用户名_帖子ID_01.ext
+   * 列表信息足够时不发请求；不够时才单独补查这一帖，补查失败的不写入清单
+   */
+  async function appendPlannedFilenames(lines, post, profileUid, username, options) {
+    const { includeVideos, includeCollabPosts } = options;
+    const stats = taskState.stats;
+
+    if (post.items.length === 0 || needsAuthorLookup(post, profileUid, options)) {
+      await completePostDetail(post, username);
+      if (stats.postsLookedUp > 0 && stats.postsLookedUp % COOLDOWN_EVERY_POSTS === 0) {
+        await coolDown(`已补查 ${stats.postsLookedUp} 帖`);
+      }
+      if (!includeCollabPosts && isNonOriginalAuthorPost(post, username, profileUid)) {
+        recordCollabSkip(post);
+        return;
+      }
+    }
+    if (post.items.length === 0) {
+      stats.postsFailed++;
+      return;
+    }
+
+    const targetItems = selectTargetItems(post, includeVideos);
+    stats.filesSkippedVideo += post.items.length - targetItems.length;
+    if (targetItems.length > 0) stats.postsMatched++;
+    for (const item of targetItems) {
+      const ext = await resolveExtension(item);
+      lines.push(buildFilename(post.username, post.pk, item.index, ext));
+      stats.filesListed++;
+    }
+  }
+
+  function saveFilenameList(username, lines, partial = false) {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp =
+      `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}` +
+      `-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    const filename = `${sanitizeFilenamePart(username)}_filelist_${stamp}${partial ? '_partial' : ''}.txt`;
+    triggerBlobDownload(new Blob([`${lines.join('\n')}\n`], { type: 'text/plain;charset=utf-8' }), filename);
+    return filename;
+  }
+
+  async function runProfileExport(username, maxPostsLimit) {
+    if (taskState.running) return;
+    const options = readProfileTaskOptions(maxPostsLimit);
+    const lines = [];
+
+    resetTaskState('profile', `@${username}`, 'export');
+    try {
+      for await (const { post, profileUid } of iterateEligiblePosts(username, options)) {
+        await appendPlannedFilenames(lines, post, profileUid, username, options);
+      }
+
+      const { postsFailed } = taskState.stats;
+      const failedNote = postsFailed > 0 ? `；有 ${postsFailed} 帖拿不到信息，未写入清单` : '';
+      if (lines.length === 0) {
+        updateStatus(`没有可导出的文件名，未生成清单${failedNote}`, '');
+      } else {
+        const saved = saveFilenameList(username, lines);
+        updateStatus(`导出完成，共 ${lines.length} 个文件名${failedNote}`, `已保存: ${saved}`);
+      }
+    } catch (err) {
+      if (err instanceof AbortError) {
+        updateStatus('已手动停止，未生成清单', '');
+      } else {
+        console.error('[IG-DL] 导出清单出错:', err);
+        // 中途出错时保留已拿到的部分，文件名带 _partial 以免误当成完整清单
+        const saved = lines.length > 0 ? saveFilenameList(username, lines, true) : '';
+        updateStatus(
+          `出错: ${err.message || err}`,
+          saved ? `清单不完整，仅含前 ${taskState.stats.postsScanned} 帖: ${saved}` : ''
+        );
       }
     } finally {
       taskState.running = false;
@@ -2204,10 +2443,37 @@
           0% { transform: translateX(-100%); }
           100% { transform: translateX(320%); }
         }
+        .inc-box {
+          display: flex;
+          flex-direction: column;
+          gap: 7px;
+          padding: 8px 9px;
+          border-radius: 9px;
+          border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        .inc-title {
+          font-size: 12px;
+          font-weight: 600;
+        }
+        .hint-text {
+          font-size: 11px;
+          color: #a1a1aa;
+          word-break: break-word;
+        }
+        .hint-text.ok {
+          color: #86efac;
+        }
+        .hint-text.error {
+          color: #fca5a5;
+        }
+        .btn-small {
+          padding: 6px 10px;
+          font-size: 12px;
+        }
         .stats-bar {
           display: flex;
-          flex-wrap: wrap;
-          gap: 8px;
+          flex-direction: column;
+          gap: 2px;
           font-size: 11px;
           color: #cbd5e1;
           padding-top: 2px;
@@ -2254,7 +2520,31 @@
 
           <div id="namingHint" class="naming-hint">命名：用户名_帖子ID_01.jpg</div>
 
+          <div id="incrementalBox" class="inc-box hidden">
+            <div class="row">
+              <span class="inc-title">增量下载（可选）</span>
+              <button id="clearListBtn" class="icon-btn hidden" title="清除已导入的清单">✕</button>
+            </div>
+            <button id="importBtn" class="btn btn-secondary btn-small">导入已下载清单 (.txt)</button>
+            <input type="file" id="importInput" class="hidden" accept=".txt,text/plain" />
+            <div id="listInfo" class="hint-text"></div>
+            <div class="row">
+              <label class="checkbox-label">
+                <input type="radio" name="skipMode" id="skipStrictRadio" />
+                <span>严格（文件名）</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="radio" name="skipMode" id="skipLooseRadio" />
+                <span>宽松（帖子 ID）</span>
+              </label>
+            </div>
+            <div id="skipModeHint" class="hint-text"></div>
+          </div>
+
           <button id="actionBtn" class="btn btn-primary">下载</button>
+
+          <button id="exportBtn" class="btn btn-secondary hidden">仅导出文件名清单 (.txt)</button>
+          <div id="exportHint" class="hint-text hidden">只翻页读取帖子列表，不下载媒体；仅当列表信息不全时才单独访问该帖。导出全部符合条件的文件名，不受已导入清单影响。</div>
 
           <div id="runningControls" class="ctrl-row hidden">
             <button id="pauseBtn" class="btn btn-secondary">暂停</button>
@@ -2311,22 +2601,58 @@
       renderPanel();
     });
 
+    const importInput = shadowRoot.getElementById('importInput');
+    shadowRoot.getElementById('importBtn').addEventListener('click', () => importInput.click());
+    importInput.addEventListener('change', () => {
+      const file = importInput.files?.[0];
+      if (file) {
+        // 读完再清空，保证同一个文件修改后可以再次导入
+        importSkipListFile(file).finally(() => {
+          importInput.value = '';
+        });
+      }
+    });
+
+    shadowRoot.getElementById('clearListBtn').addEventListener('click', () => {
+      skipList = null;
+      skipListError = '';
+      renderPanel();
+    });
+
+    for (const [id, mode] of [['skipStrictRadio', 'strict'], ['skipLooseRadio', 'loose']]) {
+      shadowRoot.getElementById(id).addEventListener('change', () => {
+        setStoredValue(STORAGE_KEYS.skipListMode, mode);
+        renderPanel();
+      });
+    }
+
+    const readMaxPosts = () => {
+      const rawMax = shadowRoot.getElementById('maxPostsInput').value.trim();
+      return rawMax ? Math.max(1, parseInt(rawMax, 10) || 0) : 0;
+    };
+
     shadowRoot.getElementById('actionBtn').addEventListener('click', () => {
       if (taskState.running) return;
       const ctx = detectPageContext();
       if (ctx.type === 'post') {
         runSinglePostDownload(ctx.shortcode, ctx.usernameHint);
       } else if (ctx.type === 'profile') {
-        const rawMax = shadowRoot.getElementById('maxPostsInput').value.trim();
-        const maxPosts = rawMax ? Math.max(1, parseInt(rawMax, 10) || 0) : 0;
-        runProfileBatchDownload(ctx.username, maxPosts);
+        runProfileBatchDownload(ctx.username, readMaxPosts());
+      }
+    });
+
+    shadowRoot.getElementById('exportBtn').addEventListener('click', () => {
+      if (taskState.running) return;
+      const ctx = detectPageContext();
+      if (ctx.type === 'profile') {
+        runProfileExport(ctx.username, readMaxPosts());
       }
     });
 
     shadowRoot.getElementById('pauseBtn').addEventListener('click', () => {
       if (!taskState.running) return;
       taskState.paused = !taskState.paused;
-      updateStatus(taskState.paused ? '已暂停，点击“继续”恢复' : '继续下载中...');
+      updateStatus(taskState.paused ? '已暂停，点击“继续”恢复' : '继续执行中...');
     });
 
     shadowRoot.getElementById('stopBtn').addEventListener('click', () => {
@@ -2337,6 +2663,68 @@
     });
 
     document.body.appendChild(uiHost);
+  }
+
+  /** 统计栏内容：首行为进度，其后每种跳过原因各占一行，互不混在一起 */
+  function buildStatsLines() {
+    const st = taskState.stats;
+    const total = taskState.progress.total;
+    const exporting = taskState.action === 'export';
+    const posts =
+      taskState.mode === 'profile' && total > 0
+        ? `帖子 ${st.postsScanned}/${total}`
+        : `帖子 ${st.postsScanned}`;
+
+    const lines = [
+      exporting
+        ? `${posts} | 已列出 ${st.filesListed} 个文件名`
+        : `${posts} | 已下载 ${st.filesDownloaded} 个 | 失败 ${st.filesFailed} 个`,
+    ];
+    const optional = [
+      [st.postsFailed, `失败 · 无法获取帖子内容: ${st.postsFailed} 帖${exporting ? '（未写入清单）' : ''}`],
+      [st.filesSkippedVideo, `跳过 · 是视频: ${st.filesSkippedVideo} 个文件`],
+      [st.postsSkippedReels, `跳过 · 是 Reels: ${st.postsSkippedReels} 帖`],
+      [st.postsSkippedCollab, `跳过 · 只是协作者: ${st.postsSkippedCollab} 帖`],
+      [st.filesSkippedByList, `跳过 · 清单中已有: ${st.filesSkippedByList} 个文件`],
+      [st.postsSkippedByList, `跳过 · 清单中已有: ${st.postsSkippedByList} 帖`],
+      [exporting ? st.postsLookedUp : 0, `补查 · 列表信息不全，已单独访问: ${st.postsLookedUp} 帖`],
+    ];
+    for (const [count, text] of optional) {
+      if (count > 0) lines.push(text);
+    }
+    return lines;
+  }
+
+  function renderIncrementalBox() {
+    const running = taskState.running;
+    const mode = getSkipListMode();
+    const listInfo = shadowRoot.getElementById('listInfo');
+    const strictRadio = shadowRoot.getElementById('skipStrictRadio');
+    const looseRadio = shadowRoot.getElementById('skipLooseRadio');
+    const clearListBtn = shadowRoot.getElementById('clearListBtn');
+    const importBtn = shadowRoot.getElementById('importBtn');
+
+    if (skipList) {
+      listInfo.className = 'hint-text ok';
+      listInfo.textContent =
+        `已导入 ${skipList.fileName}：识别到 ${skipList.names.size} 个文件名、${skipList.postIds.size} 个帖子 ID`;
+    } else {
+      listInfo.className = skipListError ? 'hint-text error' : 'hint-text';
+      listInfo.textContent = skipListError || '未导入，将下载全部。可直接用 ls / tree 等命令的输出';
+    }
+    importBtn.textContent = skipList ? '重新导入清单 (.txt)' : '导入已下载清单 (.txt)';
+    clearListBtn.classList.toggle('hidden', !skipList);
+
+    strictRadio.checked = mode === 'strict';
+    looseRadio.checked = mode === 'loose';
+    shadowRoot.getElementById('skipModeHint').textContent =
+      mode === 'strict'
+        ? '文件名（含后缀）完全一致才跳过，缺的单张会补下'
+        : '清单里出现过帖子 ID 就跳过整个帖子';
+
+    for (const el of [importBtn, clearListBtn, strictRadio, looseRadio]) {
+      el.disabled = running;
+    }
   }
 
   function renderPanel() {
@@ -2350,6 +2738,9 @@
     const profileOptions = shadowRoot.getElementById('profileOptions');
     const namingHint = shadowRoot.getElementById('namingHint');
     const actionBtn = shadowRoot.getElementById('actionBtn');
+    const incrementalBox = shadowRoot.getElementById('incrementalBox');
+    const exportBtn = shadowRoot.getElementById('exportBtn');
+    const exportHint = shadowRoot.getElementById('exportHint');
     const runningControls = shadowRoot.getElementById('runningControls');
     const pauseBtn = shadowRoot.getElementById('pauseBtn');
     const includeChk = shadowRoot.getElementById('includeVideosChk');
@@ -2397,6 +2788,14 @@
 
     // 任务执行中锁定展示当前任务模式；空闲时跟随页面上下文切换
     const activeMode = taskState.running ? taskState.mode : currentContext.type;
+    const exporting = taskState.running && taskState.action === 'export';
+
+    for (const el of [incrementalBox, exportBtn, exportHint]) {
+      el.classList.toggle('hidden', activeMode === 'post');
+    }
+    exportBtn.textContent = exporting ? '正在导出清单...' : '仅导出文件名清单 (.txt)';
+    exportBtn.disabled = taskState.running;
+    renderIncrementalBox();
 
     if (activeMode === 'post') {
       modeBadge.textContent = '帖子页面';
@@ -2417,7 +2816,11 @@
       targetName.textContent = uname;
       collabOptionRow.classList.remove('hidden');
       profileOptions.classList.remove('hidden');
-      actionBtn.textContent = taskState.running ? '正在批量下载...' : '批量下载全部帖子';
+      if (taskState.running && !exporting) {
+        actionBtn.textContent = '正在批量下载...';
+      } else {
+        actionBtn.textContent = skipList ? '批量下载全部帖子（跳过清单已有）' : '批量下载全部帖子';
+      }
       const rawName = taskState.running
         ? taskState.targetLabel.replace(/^@/, '')
         : currentContext.username || '用户名';
@@ -2480,23 +2883,15 @@
         statusSub.classList.add('hidden');
       }
 
-      const st = taskState.stats;
-      if (
-        st.postsScanned > 0 ||
-        st.postsSkippedCollab > 0 ||
-        st.filesDownloaded > 0 ||
-        st.filesSkipped > 0 ||
-        st.filesFailed > 0
-      ) {
+      if (Object.values(taskState.stats).some((n) => n > 0)) {
         statsBar.classList.remove('hidden');
-        const postPart =
-          taskState.mode === 'profile' && p.total > 0
-            ? `帖子: ${st.postsScanned}/${p.total}`
-            : `帖子: ${st.postsScanned}`;
-        const collabPart =
-          st.postsSkippedCollab > 0 ? ` | 跳过协作: ${st.postsSkippedCollab}帖` : '';
-        statsBar.textContent =
-          `${postPart} | 已下: ${st.filesDownloaded}${collabPart} | 跳过: ${st.filesSkipped} | 失败: ${st.filesFailed}`;
+        statsBar.replaceChildren(
+          ...buildStatsLines().map((text) => {
+            const line = document.createElement('div');
+            line.textContent = text;
+            return line;
+          })
+        );
       } else {
         statsBar.classList.add('hidden');
       }
@@ -2527,14 +2922,7 @@
         total: 0,
         unit: nextCtx.type === 'post' ? '文件' : '帖',
       };
-      taskState.stats = {
-        postsScanned: 0,
-        postsMatched: 0,
-        postsSkippedCollab: 0,
-        filesDownloaded: 0,
-        filesSkipped: 0,
-        filesFailed: 0,
-      };
+      taskState.stats = createEmptyStats();
     }
     renderPanel();
   }
