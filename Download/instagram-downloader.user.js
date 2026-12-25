@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram 帖子与主页批量下载器
 // @namespace    local.instagram-downloader
-// @version      1.3.0
+// @version      1.3.1
 // @description  在 Instagram 用户主页批量下载全部普通帖子，在帖子页面下载当前帖子；支持开关“包含视频”与“包含协作者帖子（非原作者）”；支持只导出文件名清单，以及导入已下载清单做增量下载；统一命名为 用户名_帖子数字ID_01.ext
 // @author       GZhonghui
 // @homepageURL  https://github.com/GZhonghui/Tools
@@ -81,13 +81,13 @@
       filesDownloaded: 0,
       filesListed: 0,         // 仅导出：已列出的文件名数量
       filesSkippedVideo: 0,   // 未勾选“包含视频”
-      filesSkippedByList: 0,  // 严格模式：文件名已在清单中
+      filesSkippedByList: 0,  // 严格模式：文件名（忽略后缀）已在清单中
       filesFailed: 0,
     };
   }
 
   // 从本地 txt 导入的已下载清单；只保存在内存里，刷新页面后需要重新导入
-  // { fileName, names: Set<文件名>, postIds: Set<帖子数字ID> }
+  // { fileName, names: Set<不含后缀的文件名>, postIds: Set<帖子数字ID> }
   let skipList = null;
   let skipListError = '';
 
@@ -518,9 +518,12 @@
     return `${safeUser}_${pk}_${numStr}${ext ? `.${ext}` : ''}`;
   }
 
-  /** 下载前就能确定的后缀名；确定不了时返回空串。缺直链的只会是视频，固定为 mp4 */
-  function knownExtension(item) {
-    return item.missingUrl ? item.ext : extensionFromUrl(item.url);
+  /**
+   * 与清单比较时用的文件名，不含后缀：Instagram 可能给同一张图片换后缀（如 .jpg 变成 .png），
+   * 而同一帖子的同一序号就是同一个文件
+   */
+  function buildSkipKey(post, item) {
+    return buildFilename(post.username, post.pk, item.index, '');
   }
 
   /** 按“包含视频”开关筛出帖子里真正要下载的媒体（下载与导出共用，保证两边一致） */
@@ -540,11 +543,14 @@
     // 去掉终端颜色控制符，否则会和文件名粘在一起（如 tree -C、ls --color=always）
     const text = rawText.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
 
-    // 必须整个词完全符合命名格式，xxx_01.jpg.crdownload 之类的未完成文件不算
+    // 整个词必须完全符合命名格式，保存时去掉后缀；只认图片/视频后缀（或没有后缀），
+    // 避免把 xxx_01.jpg.crdownload 之类的未完成文件、xxx_01.json 之类的附属文件算作已有
     const names = new Set();
     for (const token of text.match(/[\p{L}\p{M}\p{N}._-]+/gu) || []) {
-      const name = token.replace(/^-+/, '');
-      if (/^.+_\d+_\d{2,}\.[A-Za-z0-9]+$/.test(name)) names.add(name);
+      const m = token
+        .replace(/^-+/, '')
+        .match(/^(.+_\d+_\d{2,})(?:\.(?:jpe?g|png|webp|heic|heif|avif|gif|mp4|m4v|mov))?$/i);
+      if (m) names.add(m[1]);
     }
 
     // 帖子 ID：文件名中的 _ID_01，或单独出现的长数字（位数下限用来排除 ls -l 的文件大小、日期等）
@@ -1672,8 +1678,7 @@
     setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
   }
 
-  /** 返回保存的文件名；若拿到真实后缀后发现文件名已在 skipNames 中，则不保存并返回 null */
-  async function downloadMediaFile(mediaItem, username, pk, skipNames = null, retryCount = 0) {
+  async function downloadMediaFile(mediaItem, username, pk, retryCount = 0) {
     if (taskState.aborted) throw new AbortError();
     if (!mediaItem.url) {
       throw new Error('缺少媒体直链');
@@ -1682,14 +1687,13 @@
       const { blob, contentType } = await fetchMediaBlob(mediaItem.url);
       const ext = inferExtension(mediaItem.url, mediaItem.type, contentType);
       const filename = buildFilename(username, pk, mediaItem.index, ext);
-      if (skipNames?.has(filename)) return null;
       triggerBlobDownload(blob, filename);
       return filename;
     } catch (err) {
       if (err instanceof AbortError) throw err;
       if (retryCount < 2) {
         await cancellableSleep(1500 * (retryCount + 1));
-        return downloadMediaFile(mediaItem, username, pk, skipNames, retryCount + 1);
+        return downloadMediaFile(mediaItem, username, pk, retryCount + 1);
       }
       throw err;
     }
@@ -1725,7 +1729,7 @@
   }
 
   /**
-   * @param {Set<string>|null} skipNames 严格模式下的已有文件名集合，命中则跳过该文件
+   * @param {Set<string>|null} skipNames 严格模式下的已有文件名集合（不含后缀），命中则跳过该文件
    */
   async function downloadPostItems(post, includeVideos, fileDelayMs, trackFileProgress = false, skipNames = null) {
     const targetItems = selectTargetItems(post, includeVideos);
@@ -1754,20 +1758,16 @@
       if (taskState.aborted) throw new AbortError();
 
       const previewName = buildFilename(post.username, post.pk, item.index, item.ext);
-      if (skipNames?.has(buildFilename(post.username, post.pk, item.index, knownExtension(item)))) {
+      if (skipNames?.has(buildSkipKey(post, item))) {
         taskState.stats.filesSkippedByList++;
         updateStatus(`跳过清单中已有的文件: ${previewName}`, `帖子 ID: ${post.pk}`);
         continue;
       }
       updateStatus(`正在下载: ${previewName}`, `帖子 ID: ${post.pk}`);
       try {
-        const saved = await downloadMediaFile(item, post.username, post.pk, skipNames);
-        if (saved) {
-          downloaded++;
-          taskState.stats.filesDownloaded++;
-        } else {
-          taskState.stats.filesSkippedByList++;
-        }
+        await downloadMediaFile(item, post.username, post.pk);
+        downloaded++;
+        taskState.stats.filesDownloaded++;
       } catch (err) {
         if (err instanceof AbortError) throw err;
         failed++;
@@ -1997,9 +1997,7 @@
         const allInSkipList =
           skipNames !== null &&
           plannedItems.length > 0 &&
-          plannedItems.every((it) =>
-            skipNames.has(buildFilename(post.username, post.pk, it.index, knownExtension(it)))
-          );
+          plannedItems.every((it) => skipNames.has(buildSkipKey(post, it)));
         if (allInSkipList) {
           await downloadPostItems(post, includeVideos, fileDelayMs, false, skipNames);
           continue;
@@ -2080,7 +2078,8 @@
 
   /** 导出用：直链路径里没有后缀时，只请求响应头来确认，规则与实际下载一致 */
   async function resolveExtension(item) {
-    const ext = knownExtension(item);
+    // 列表里缺直链的只会是视频，固定为 mp4
+    const ext = item.missingUrl ? item.ext : extensionFromUrl(item.url);
     if (ext) return ext;
     try {
       const { contentType } = await fetchMediaBlob(item.url, 'HEAD');
@@ -2719,7 +2718,7 @@
     looseRadio.checked = mode === 'loose';
     shadowRoot.getElementById('skipModeHint').textContent =
       mode === 'strict'
-        ? '文件名（含后缀）完全一致才跳过，缺的单张会补下'
+        ? '文件名一致才跳过（忽略 .jpg/.png 等后缀），缺的单张会补下'
         : '清单里出现过帖子 ID 就跳过整个帖子';
 
     for (const el of [importBtn, clearListBtn, strictRadio, looseRadio]) {
