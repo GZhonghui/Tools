@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Instagram 帖子与主页批量下载器
 // @namespace    local.instagram-downloader
-// @version      1.3.1
-// @description  在 Instagram 用户主页批量下载全部普通帖子，在帖子页面下载当前帖子；支持开关“包含视频”与“包含协作者帖子（非原作者）”；支持只导出文件名清单，以及导入已下载清单做增量下载；统一命名为 用户名_帖子数字ID_01.ext
+// @version      1.4.0
+// @description  在 Instagram 用户主页批量下载全部普通帖子，在帖子页面下载当前帖子；支持开关“包含视频”与“包含协作者帖子（非原作者）”；支持只导出文件名清单，以及导入已下载清单做增量下载；在用户的 Reels 标签页批量下载全部 Reels；普通帖子命名为 用户名_帖子数字ID_01.ext，Reels 命名为 用户名_数字ID.mp4
 // @author       GZhonghui
 // @homepageURL  https://github.com/GZhonghui/Tools
 // @match        https://www.instagram.com/*
@@ -96,7 +96,7 @@
     running: false,
     paused: false,
     aborted: false,
-    mode: null, // 'post' | 'profile'
+    mode: null, // 'post' | 'profile' | 'reels'
     action: 'download', // 'download' | 'export'
     targetLabel: '',
     progress: {
@@ -231,6 +231,7 @@
    * 返回：
    *  - { type: 'post', shortcode, usernameHint }
    *  - { type: 'profile', username }
+   *  - { type: 'reels', username }
    *  - { type: 'other' }
    */
   function detectPageContext(pathname = location.pathname) {
@@ -270,6 +271,16 @@
       /^[A-Za-z0-9._]{1,30}$/.test(first)
     ) {
       return { type: 'profile', username: first };
+    }
+
+    // 用户主页的 Reels 标签页: /<username>/reels
+    if (
+      parts.length === 2 &&
+      parts[1].toLowerCase() === 'reels' &&
+      !RESERVED_ROUTES.has(first.toLowerCase()) &&
+      /^[A-Za-z0-9._]{1,30}$/.test(first)
+    ) {
+      return { type: 'reels', username: first };
     }
 
     return { type: 'other' };
@@ -512,10 +523,11 @@
     return false;
   }
 
+  /** index 为 0 时不带序号（Reels 每条只有一个视频，命名为 用户名_ID.mp4） */
   function buildFilename(username, pk, index, ext) {
     const safeUser = sanitizeFilenamePart(username);
-    const numStr = String(index).padStart(2, '0');
-    return `${safeUser}_${pk}_${numStr}${ext ? `.${ext}` : ''}`;
+    const numPart = index ? `_${String(index).padStart(2, '0')}` : '';
+    return `${safeUser}_${pk}${numPart}${ext ? `.${ext}` : ''}`;
   }
 
   /**
@@ -1188,9 +1200,12 @@
 
   /**
    * 获取单个帖子的标准媒体结构（多重兜底）
+   * needAuthor 为 true 时，缓存里缺少作者用户名的数据不算数，必须重新请求
    */
-  async function fetchSinglePost(shortcode, usernameHint = '') {
+  async function fetchSinglePost(shortcode, usernameHint = '', needAuthor = false) {
     const mediaId = shortcodeToMediaId(shortcode);
+    const isCacheUsable = (parsed) =>
+      parsed && parsed.items.length > 0 && !parsed.needsDetail && (!needAuthor || parsed.authorUsername);
 
     // 策略 1: 优先命中被动嗅探缓存（零额外请求）
     const cached =
@@ -1198,7 +1213,7 @@
       (mediaId ? runtimeState.mediaCacheByPk.get(mediaId) : null);
     if (cached) {
       const parsed = extractPostMedia(cached, usernameHint);
-      if (parsed && parsed.items.length > 0 && !parsed.needsDetail) return parsed;
+      if (isCacheUsable(parsed)) return parsed;
     }
 
     // 策略 2: 扫描当前页面 SSR 内嵌 JSON（零额外请求）
@@ -1208,7 +1223,7 @@
       (mediaId ? runtimeState.mediaCacheByPk.get(mediaId) : null);
     if (afterScan) {
       const parsed = extractPostMedia(afterScan, usernameHint);
-      if (parsed && parsed.items.length > 0 && !parsed.needsDetail) return parsed;
+      if (isCacheUsable(parsed)) return parsed;
     }
 
     // 策略 3: 直接请求 /api/v1/media/{mediaId}/info/
@@ -1712,7 +1727,7 @@
     taskState.progress = {
       current: 0,
       total: 0,
-      unit: mode === 'post' ? '文件' : '帖',
+      unit: mode === 'post' ? '文件' : mode === 'reels' ? '个' : '帖',
     };
     taskState.stats = createEmptyStats();
     taskState.statusText = '准备开始...';
@@ -1854,7 +1869,7 @@
       try {
         const retryLabel = attempt > 0 ? `（重试 ${attempt}/${DETAIL_MAX_RETRIES}）` : '';
         updateStatus(`正在补查帖子详情: ${post.shortcode}${retryLabel}`, `帖子 ID: ${post.pk}`);
-        const detailed = await fetchSinglePost(post.shortcode, username);
+        const detailed = await fetchSinglePost(post.shortcode, username, !post.authorUsername);
         if (detailed.items.length > 0) post.items = detailed.items;
         if (detailed.authorUsername) post.authorUsername = detailed.authorUsername;
         if (detailed.authorId) post.authorId = detailed.authorId;
@@ -2164,6 +2179,193 @@
           `出错: ${err.message || err}`,
           saved ? `清单不完整，仅含前 ${taskState.stats.postsScanned} 帖: ${saved}` : ''
         );
+      }
+    } finally {
+      taskState.running = false;
+      taskState.paused = false;
+      renderPanel();
+    }
+  }
+
+  // =========================
+  // Reels 批量下载（用户的 Reels 标签页，与普通帖子下载相互独立）
+  // =========================
+  /** 列表里的 Reels 可能没写 media_type，会被误认成图片而拿到封面，这里补上 */
+  function markAsReel(node) {
+    node.media_type ??= 2;
+    return node;
+  }
+
+  /**
+   * 异步生成器：遍历用户的全部 Reels
+   *  1. 优先用 /api/v1/clips/user/ 翻页，列表里直接带视频直链
+   *  2. 接口不可用（或中途失败）时，滚动 Reels 标签页收集链接，再由调用方逐个补查；重复项由调用方去重
+   */
+  async function* iterateUserReels(username, userId, pageDelayMs) {
+    const seenCursors = new Set();
+    let maxId = '';
+    try {
+      if (!userId) throw new Error('找不到用户 ID');
+      for (let pageNum = 1; ; pageNum++) {
+        await cancellableSleep(0);
+        updateStatus(`正在获取 @${username} 第 ${pageNum} 页 Reels 列表...`);
+        const params = new URLSearchParams({
+          target_user_id: userId,
+          page_size: '50',
+          include_feed_video: 'true',
+        });
+        if (maxId) params.set('max_id', maxId);
+        const json = await igFetchJson('/api/v1/clips/user/', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: params.toString(),
+        });
+        const medias = (Array.isArray(json?.items) ? json.items : []).map((it) => it?.media).filter(Boolean);
+        if (pageNum === 1 && medias.length === 0) throw new Error('接口没有返回 Reels');
+        for (const media of medias) {
+          cacheMediaObject(markAsReel(media));
+          yield media;
+        }
+
+        const nextId = String(json?.paging_info?.max_id || '');
+        if (!json?.paging_info?.more_available || !nextId) return;
+        if (seenCursors.has(nextId)) throw new Error('翻页游标未推进');
+        seenCursors.add(nextId);
+        maxId = nextId;
+
+        const waitMs = pageDelayMs + Math.floor(Math.random() * 500);
+        updateStatus(`等待翻页防风控间隔 (${(waitMs / 1000).toFixed(1)}s)...`);
+        await cancellableSleep(waitMs);
+      }
+    } catch (err) {
+      if (err instanceof AbortError) throw err;
+      console.warn('[IG-DL] Reels 列表接口失败，改为滚动页面收集:', err.message);
+    }
+    yield* iterateReelsByScrolling(username, pageDelayMs);
+  }
+
+  async function* iterateReelsByScrolling(username, pageDelayMs) {
+    const lowerUser = username.toLowerCase();
+    const findLinks = () => [...document.querySelectorAll('main a[href*="/reel/"]')];
+    const seenCodes = new Set();
+    let idleRounds = 0;
+
+    // 连续 6 轮没有新内容即视为到底
+    while (idleRounds < 6) {
+      await cancellableSleep(0);
+      const ctx = detectPageContext();
+      if (ctx.type !== 'reels' || ctx.username.toLowerCase() !== lowerUser) {
+        throw new Error('页面已离开该用户的 Reels 标签页，无法继续滚动加载');
+      }
+
+      const countBefore = seenCodes.size;
+      for (const link of findLinks()) {
+        const code = (link.getAttribute('href') || '').match(/\/reel\/([A-Za-z0-9_-]{5,})/)?.[1];
+        if (!code || seenCodes.has(code)) continue;
+        seenCodes.add(code);
+        yield markAsReel(runtimeState.mediaCacheByCode.get(code) || { code });
+      }
+      idleRounds = seenCodes.size > countBefore ? 0 : idleRounds + 1;
+
+      findLinks().pop()?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      window.scrollBy({
+        top: Math.max(500, Math.floor(window.innerHeight * 0.9)),
+        behavior: 'smooth',
+      });
+      updateStatus('正在滚动页面加载更多 Reels...', `已发现 ${seenCodes.size} 个`);
+      await cancellableSleep(Math.max(1200, pageDelayMs) + Math.floor(Math.random() * 500));
+    }
+  }
+
+  /** 下载单个 Reel；列表缺少视频直链或作者信息时先补查 */
+  async function downloadReel(post, username, profileUid, includeCollabPosts) {
+    const stats = taskState.stats;
+    const findVideo = () => post.items.find((it) => it.type === 'video' && it.url);
+    const authorKnown = post.authorUsername || (post.authorId && post.authorId === profileUid);
+
+    if (!findVideo() || !authorKnown) {
+      await completePostDetail(post, username);
+      if (!includeCollabPosts && isNonOriginalAuthorPost(post, username, profileUid)) {
+        recordCollabSkip(post);
+        return;
+      }
+    }
+
+    const video = findVideo();
+    if (!video) {
+      stats.postsFailed++;
+      return;
+    }
+    const item = { ...video, index: 0 };
+    const previewName = buildFilename(post.username, post.pk, item.index, item.ext);
+    updateStatus(`正在下载: ${previewName}`, `Reel ID: ${post.pk}`);
+    try {
+      await downloadMediaFile(item, post.username, post.pk);
+      stats.filesDownloaded++;
+    } catch (err) {
+      if (err instanceof AbortError) throw err;
+      stats.filesFailed++;
+      console.error(`[IG-DL] 下载失败 (${previewName}):`, err);
+    }
+  }
+
+  async function runReelsDownload(username, maxReels) {
+    if (taskState.running) return;
+    const { includeCollabPosts, pageDelayMs } = readProfileTaskOptions(maxReels);
+    const fileDelayMs = Math.max(200, Number(getStoredValue(STORAGE_KEYS.fileDelayMs, 450)) || 450);
+    const skipIds = skipList ? skipList.postIds : null; // 每个 Reel 只有一个文件，按 ID 判断即可
+
+    resetTaskState('reels', `@${username}`);
+    const { stats, progress } = taskState;
+    const seenPks = new Set();
+    let sinceCooldown = 0;
+
+    try {
+      updateStatus(`正在获取 @${username} 的用户信息...`);
+      const { userId } = await fetchUserProfileMeta(username);
+      progress.total = maxReels; // 接口不提供 Reels 总数，未设上限时只显示已处理数量
+
+      for await (const rawItem of iterateUserReels(username, userId, pageDelayMs)) {
+        const post = extractPostMedia(rawItem, username);
+        if (!post || seenPks.has(post.pk)) continue;
+        seenPks.add(post.pk);
+        stats.postsScanned++;
+        progress.current = stats.postsScanned;
+        const isLast = maxReels > 0 && stats.postsScanned >= maxReels;
+
+        if (!includeCollabPosts && isNonOriginalAuthorPost(post, username, userId)) {
+          recordCollabSkip(post);
+        } else if (skipIds?.has(post.pk)) {
+          stats.postsSkippedByList++;
+          updateStatus('跳过清单中已有的 Reel', `Reel ID: ${post.pk}`);
+        } else {
+          await downloadReel(post, username, userId, includeCollabPosts);
+          renderPanel();
+          sinceCooldown++;
+          if (!isLast && sinceCooldown >= COOLDOWN_EVERY_POSTS) {
+            sinceCooldown = 0;
+            await coolDown(`已处理 ${stats.postsScanned} 个 / 已下 ${stats.filesDownloaded} 个`);
+          } else if (!isLast) {
+            await cancellableSleep(fileDelayMs + Math.floor(Math.random() * 250));
+          }
+        }
+        if (isLast) break;
+      }
+
+      progress.total = progress.current;
+      if (stats.postsScanned === 0) {
+        updateStatus('没有找到 Reels', '');
+      } else {
+        let detail = stats.filesDownloaded > 0 ? '全部成功' : '没有需要下载的 Reels';
+        if (stats.filesFailed > 0 || stats.postsFailed > 0) detail = '有失败项，详情见浏览器控制台';
+        updateStatus(`Reels 下载完成！共 ${stats.postsScanned} 个，下载 ${stats.filesDownloaded} 个`, detail);
+      }
+    } catch (err) {
+      if (err instanceof AbortError) {
+        updateStatus(`已手动停止（已下载 ${stats.filesDownloaded} 个 Reels）`);
+      } else {
+        console.error('[IG-DL] Reels 下载出错:', err);
+        updateStatus(`出错: ${err.message || err}`, `已下载 ${stats.filesDownloaded} 个 Reels`);
       }
     } finally {
       taskState.running = false;
@@ -2492,7 +2694,7 @@
         </div>
 
         <div class="body">
-          <div class="row">
+          <div id="videoOptionRow" class="row">
             <label class="checkbox-label">
               <input type="checkbox" id="includeVideosChk" />
               <span>包含视频</span>
@@ -2508,7 +2710,7 @@
 
           <div id="profileOptions" class="options-grid hidden">
             <div class="field">
-              <label for="maxPostsInput">最多帖子数 (留空=全部)</label>
+              <label id="maxPostsLabel" for="maxPostsInput">最多帖子数 (留空=全部)</label>
               <input type="number" id="maxPostsInput" min="1" placeholder="全部" />
             </div>
             <div class="field">
@@ -2527,7 +2729,7 @@
             <button id="importBtn" class="btn btn-secondary btn-small">导入已下载清单 (.txt)</button>
             <input type="file" id="importInput" class="hidden" accept=".txt,text/plain" />
             <div id="listInfo" class="hint-text"></div>
-            <div class="row">
+            <div id="skipModeRow" class="row">
               <label class="checkbox-label">
                 <input type="radio" name="skipMode" id="skipStrictRadio" />
                 <span>严格（文件名）</span>
@@ -2544,6 +2746,7 @@
 
           <button id="exportBtn" class="btn btn-secondary hidden">仅导出文件名清单 (.txt)</button>
           <div id="exportHint" class="hint-text hidden">只翻页读取帖子列表，不下载媒体；仅当列表信息不全时才单独访问该帖。导出全部符合条件的文件名，不受已导入清单影响。</div>
+          <div id="reelsHint" class="hint-text hidden">以上功能都不包含 Reels；要下载 Reels，请切换到该用户的 Reels 标签页。</div>
 
           <div id="runningControls" class="ctrl-row hidden">
             <button id="pauseBtn" class="btn btn-secondary">暂停</button>
@@ -2637,6 +2840,8 @@
         runSinglePostDownload(ctx.shortcode, ctx.usernameHint);
       } else if (ctx.type === 'profile') {
         runProfileBatchDownload(ctx.username, readMaxPosts());
+      } else if (ctx.type === 'reels') {
+        runReelsDownload(ctx.username, readMaxPosts());
       }
     });
 
@@ -2669,10 +2874,11 @@
     const st = taskState.stats;
     const total = taskState.progress.total;
     const exporting = taskState.action === 'export';
+    const isReels = taskState.mode === 'reels';
+    const unit = isReels ? '个' : '帖';
     const posts =
-      taskState.mode === 'profile' && total > 0
-        ? `帖子 ${st.postsScanned}/${total}`
-        : `帖子 ${st.postsScanned}`;
+      `${isReels ? 'Reels' : '帖子'} ${st.postsScanned}` +
+      (taskState.mode !== 'post' && total > 0 ? `/${total}` : '');
 
     const lines = [
       exporting
@@ -2680,12 +2886,12 @@
         : `${posts} | 已下载 ${st.filesDownloaded} 个 | 失败 ${st.filesFailed} 个`,
     ];
     const optional = [
-      [st.postsFailed, `失败 · 无法获取帖子内容: ${st.postsFailed} 帖${exporting ? '（未写入清单）' : ''}`],
+      [st.postsFailed, `失败 · 无法获取${isReels ? '视频' : '帖子内容'}: ${st.postsFailed} ${unit}${exporting ? '（未写入清单）' : ''}`],
       [st.filesSkippedVideo, `跳过 · 是视频: ${st.filesSkippedVideo} 个文件`],
       [st.postsSkippedReels, `跳过 · 是 Reels: ${st.postsSkippedReels} 帖`],
-      [st.postsSkippedCollab, `跳过 · 只是协作者: ${st.postsSkippedCollab} 帖`],
+      [st.postsSkippedCollab, `跳过 · 只是协作者: ${st.postsSkippedCollab} ${unit}`],
       [st.filesSkippedByList, `跳过 · 清单中已有: ${st.filesSkippedByList} 个文件`],
-      [st.postsSkippedByList, `跳过 · 清单中已有: ${st.postsSkippedByList} 帖`],
+      [st.postsSkippedByList, `跳过 · 清单中已有: ${st.postsSkippedByList} ${unit}`],
       [exporting ? st.postsLookedUp : 0, `补查 · 列表信息不全，已单独访问: ${st.postsLookedUp} 帖`],
     ];
     for (const [count, text] of optional) {
@@ -2694,7 +2900,7 @@
     return lines;
   }
 
-  function renderIncrementalBox() {
+  function renderIncrementalBox(isReels) {
     const running = taskState.running;
     const mode = getSkipListMode();
     const listInfo = shadowRoot.getElementById('listInfo');
@@ -2706,7 +2912,9 @@
     if (skipList) {
       listInfo.className = 'hint-text ok';
       listInfo.textContent =
-        `已导入 ${skipList.fileName}：识别到 ${skipList.names.size} 个文件名、${skipList.postIds.size} 个帖子 ID`;
+        `已导入 ${skipList.fileName}：识别到 ` +
+        (isReels ? '' : `${skipList.names.size} 个文件名、`) +
+        `${skipList.postIds.size} 个${isReels ? '' : '帖子'} ID`;
     } else {
       listInfo.className = skipListError ? 'hint-text error' : 'hint-text';
       listInfo.textContent = skipListError || '未导入，将下载全部。可直接用 ls / tree 等命令的输出';
@@ -2716,8 +2924,10 @@
 
     strictRadio.checked = mode === 'strict';
     looseRadio.checked = mode === 'loose';
-    shadowRoot.getElementById('skipModeHint').textContent =
-      mode === 'strict'
+    shadowRoot.getElementById('skipModeRow').classList.toggle('hidden', isReels);
+    shadowRoot.getElementById('skipModeHint').textContent = isReels
+      ? '清单里出现过 Reel 的 ID 就跳过'
+      : mode === 'strict'
         ? '文件名一致才跳过（忽略 .jpg/.png 等后缀），缺的单张会补下'
         : '清单里出现过帖子 ID 就跳过整个帖子';
 
@@ -2756,8 +2966,8 @@
     const statusSub = shadowRoot.getElementById('statusSub');
     const statsBar = shadowRoot.getElementById('statsBar');
 
-    // 页面既不是主页也不是帖子，且没有正在执行的任务 -> 隐藏整个悬浮窗
-    const shouldShow = taskState.running || currentContext.type === 'profile' || currentContext.type === 'post';
+    // 页面不是主页、Reels 标签页或帖子，且没有正在执行的任务 -> 隐藏整个悬浮窗
+    const shouldShow = taskState.running || currentContext.type !== 'other';
     if (!shouldShow) {
       pillBtn.classList.add('hidden');
       card.classList.add('hidden');
@@ -2789,12 +2999,18 @@
     const activeMode = taskState.running ? taskState.mode : currentContext.type;
     const exporting = taskState.running && taskState.action === 'export';
 
-    for (const el of [incrementalBox, exportBtn, exportHint]) {
-      el.classList.toggle('hidden', activeMode === 'post');
+    const isReels = activeMode === 'reels';
+
+    incrementalBox.classList.toggle('hidden', activeMode === 'post');
+    for (const el of [exportBtn, exportHint, shadowRoot.getElementById('reelsHint')]) {
+      el.classList.toggle('hidden', activeMode !== 'profile');
     }
+    shadowRoot.getElementById('videoOptionRow').classList.toggle('hidden', isReels);
+    shadowRoot.getElementById('maxPostsLabel').textContent =
+      isReels ? '最多数量 (留空=全部)' : '最多帖子数 (留空=全部)';
     exportBtn.textContent = exporting ? '正在导出清单...' : '仅导出文件名清单 (.txt)';
     exportBtn.disabled = taskState.running;
-    renderIncrementalBox();
+    renderIncrementalBox(isReels);
 
     if (activeMode === 'post') {
       modeBadge.textContent = '帖子页面';
@@ -2810,23 +3026,23 @@
       const uname = taskState.running
         ? taskState.targetLabel
         : `@${currentContext.username || ''}`;
-      modeBadge.textContent = '用户主页';
+      modeBadge.textContent = isReels ? 'Reels' : '用户主页';
       modeBadge.className = 'badge';
       targetName.textContent = uname;
       collabOptionRow.classList.remove('hidden');
       profileOptions.classList.remove('hidden');
       if (taskState.running && !exporting) {
-        actionBtn.textContent = '正在批量下载...';
+        actionBtn.textContent = isReels ? '正在下载 Reels...' : '正在批量下载...';
       } else {
-        actionBtn.textContent = skipList ? '批量下载全部帖子（跳过清单已有）' : '批量下载全部帖子';
+        actionBtn.textContent =
+          (isReels ? '下载全部 Reels' : '批量下载全部帖子') + (skipList ? '（跳过清单已有）' : '');
       }
       const rawName = taskState.running
         ? taskState.targetLabel.replace(/^@/, '')
         : currentContext.username || '用户名';
       const includeCollab = Boolean(getStoredValue(STORAGE_KEYS.includeCollabPosts, false));
-      namingHint.textContent = includeCollab
-        ? '命名：原作者用户名_帖子数字ID_01.ext'
-        : `命名：${rawName}_帖子数字ID_01.ext`;
+      namingHint.textContent =
+        `命名：${includeCollab ? '原作者用户名' : rawName}_${isReels ? '数字ID.mp4' : '帖子数字ID_01.ext'}`;
     }
 
     includeChk.disabled = taskState.running;
@@ -2852,7 +3068,8 @@
       const showProgress = taskState.running || p.total > 0 || p.current > 0;
       if (showProgress) {
         progressWrap.classList.remove('hidden');
-        progressLabel.textContent = p.unit === '文件' ? '文件进度' : '帖子进度';
+        progressLabel.textContent =
+          p.unit === '文件' ? '文件进度' : p.unit === '个' ? 'Reels 进度' : '帖子进度';
         if (p.total > 0) {
           const pct = Math.min(100, Math.round((p.current / p.total) * 100));
           progressCounter.textContent = `${p.current} / ${p.total} (${pct}%)`;
