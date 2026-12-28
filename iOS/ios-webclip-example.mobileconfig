@@ -1,0 +1,604 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+================================================================================
+iOS WebClip (.mobileconfig) 通用模板示例
+模板版本: v1.0
+用途: 将任意网页打包为风格统一、带自定义图标与标题的 iOS 主屏幕入口（类原生 App 体验）。
+说明: 本文件为可实际安装测试的 Example，当前演示数据保留为 Google。
+
+[统一风格约定（所有基于本模板生成的配置必须严格保持一致）]
+1. 文件命名风格统一:
+   - 固定格式: ios-webclip-<slug>.mobileconfig
+   - <slug> 规则: 纯小写英文字母、数字与连字符(-)，禁止中文、空格、下划线和大写。
+   - 示例: ios-webclip-dzmm.mobileconfig / ios-webclip-github.mobileconfig
+   - 若同一站点拆多个入口，可加短后缀: ios-webclip-github-issues.mobileconfig
+2. 描述文件内部命名与元信息统一（在「设置 -> VPN 与设备管理」中整齐划一）:
+   - 内层 PayloadIdentifier  : local.webclip.<slug>.item
+   - 外层 PayloadIdentifier  : local.webclip.<slug>.profile
+   - 内层 PayloadDisplayName : <Label> WebClip（例如: 电子魅魔 WebClip）
+   - 外层 PayloadDisplayName : <Label> 桌面图标（例如: 电子魅魔 桌面图标）
+   - 内层 PayloadDescription : 在 iOS 主屏幕创建 <Label> 网页快捷图标
+   - 外层 PayloadDescription : iOS WebClip 桌面入口：<Label>（基于模板 v1.0）
+   - PayloadOrganization     : 统一固定为 Personal
+3. 运行模式默认统一:
+   - 除非用户明确要求，否则统一保持 FullScreen=true、IgnoreManifestScope=true、
+     IsRemovable=true、Precomposed=true。
+4. 图标选取原则统一（官方优先、不乱魔改）:
+   - 首选直接使用目标网站/应用的官方原版高清图标，尽量保持官方原貌；
+   - 仅当官方无高清图、或官方图标确实不好看时，才与用户确认后另找替代图标。
+   - AI 联网找图后建议先给用户看图标预览，确认没问题（无需换图）再写入最终文件。
+
+[AI / 人工复用本模板时的必填检查清单]
+1. 每次生成新应用时必须修改的字段:
+   - 内层 Label、URL、Icon
+   - 内层 PayloadIdentifier、PayloadUUID、PayloadDisplayName、PayloadDescription
+   - 外层 PayloadIdentifier、PayloadUUID、PayloadDisplayName、PayloadDescription
+   - 严禁复用本示例或其他应用的 PayloadIdentifier / PayloadUUID，否则会覆盖旧图标。
+2. XML 合法性校验:
+   - 文本字段须正确转义 XML 特殊字符（& -> &amp; 等），注释中禁止出现连续双连字符。
+   - 生成完成后用 Python plistlib.loads() 或 macOS plutil -lint 校验格式无误。
+3. iPhone 安装与卸载位置:
+   - 安装: 传到手机（AirDrop / 文件 App / Safari）-> 点开触发「已下载描述文件」
+           -> 8 分钟内进入「设置 -> 通用 -> VPN 与设备管理」完成安装。
+   - 卸载: 进入「设置 -> 通用 -> VPN 与设备管理 -> 配置描述文件 -> 移除描述文件」
+           （可一次性彻底清除描述文件与桌面图标）。
+================================================================================
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<!--
+			[Label] 桌面图标下方显示的应用标题
+			标准:
+			- iOS 按像素宽度动态截断，目标是默认字体下不出现 "..." / "…" 省略号。
+			- 纯中文/全角: 建议 <= 4 个字（最保险），最多不超过 5 个字。
+			- 纯英文/半角: 建议 <= 11~12 个字符（含空格）；含大量宽字母(W/M)或全大写时 <= 10 个字符。
+			- 中英混排: 按「1 汉字约等于 2 英文字符」估算，总宽度 <= 10~11 个半角字符。
+			- 命名原则: 去掉副标题与网站后缀（例如用「电子魅魔」而非「电子魅魔 - AI平台」）。
+			-->
+			<key>Label</key>
+			<string>Google</string>
+
+			<!--
+			[URL] 点击图标后打开的目标网址
+			标准:
+			- 必须使用干净的规范网址（Canonical URL），优先 https://。
+			- 去除追踪与无关参数（如 utm_*、spm、fbclid、ref、from 等）、临时会话参数与无意义 #hash。
+			- 直接指向稳定入口页（主页或 Web App 根路径），避免短链或多余的中间跳转页。
+			-->
+			<key>URL</key>
+			<string>https://www.google.com</string>
+
+			<!--
+			[FullScreen] 运行形态开关
+			标准:
+			- true（默认推荐）: 独立全屏 Web App 模式，无 Safari 地址栏/底部工具栏，多任务独立卡片。
+			  注意: Cookie/localStorage 与 Safari 隔离（首次需单独登录一次，之后保持登录）；
+			  不生效 Safari 扩展；iOS 26/27 顶部会有系统自带 Liquid Glass 渐隐模糊带。
+			- false: 跳转回 Safari 打开，保留自定义图标，带地址栏，与 Safari 完全共享登录态和扩展。
+			-->
+			<key>FullScreen</key>
+			<true/>
+
+			<!--
+			[IgnoreManifestScope] 是否允许全屏窗口内跨子域/外部鉴权跳转
+			标准:
+			- 仅在 FullScreen 为 true 时生效；个人 WebClip 建议保持 true。
+			- 可避免登录 OAuth、跳转子域名或翻页时被系统强行踢回 Safari。
+			-->
+			<key>IgnoreManifestScope</key>
+			<true/>
+
+			<!--
+			[IsRemovable] 是否允许用户在桌面长按删除该图标
+			标准:
+			- 个人设备务必保持 true（设为 false 时无法在桌面直接删除，只能去设置移除描述文件）。
+			-->
+			<key>IsRemovable</key>
+			<true/>
+
+			<!--
+			[Precomposed] 是否按原图渲染图标
+			标准:
+			- 务必保持 true，防止 iOS 对图标额外叠加系统高光/修饰效果。
+			-->
+			<key>Precomposed</key>
+			<true/>
+
+			<!--
+			[PayloadType] 载荷类型（固定值，请勿修改）
+			标准:
+			- 固定为 com.apple.webClip.managed，确保本描述文件仅创建桌面网页快捷入口，
+			  不涉及任何证书、代理、VPN 或 MDM 设备控制权限。
+			-->
+			<key>PayloadType</key>
+			<string>com.apple.webClip.managed</string>
+
+			<!--
+			[PayloadIdentifier] 内层载荷唯一标识符（每个应用必须唯一）
+			标准:
+			- 统一格式: local.webclip.<slug>.item（<slug> 与文件名保持完全一致）
+			- 切勿与其他已安装 WebClip 重复，否则新安装的会覆盖旧图标。
+			- 当前为示例值（example），正式应用按统一格式替换。
+			-->
+			<key>PayloadIdentifier</key>
+			<string>local.webclip.example.item</string>
+
+			<!--
+			[PayloadUUID] 内层载荷 UUID（每个新文件必须重新生成）
+			标准:
+			- 标准大写 UUID v4（例如用 uuid.uuid4() 生成），必须与外层 PayloadUUID 不同。
+			-->
+			<key>PayloadUUID</key>
+			<string>2B290973-5C94-4D3F-8321-C1B78536D8B1</string>
+
+			<!--
+			[PayloadDisplayName] 内层载荷显示名（显示在「设置 -> 描述文件详情」中）
+			标准:
+			- 正式应用统一格式: <Label> WebClip（例如: 电子魅魔 WebClip）
+			- 当前为示例模板占位值。
+			-->
+			<key>PayloadDisplayName</key>
+			<string>iOS WebClip Example (Google)</string>
+
+			<!--
+			[PayloadDescription] 内层载荷说明（仅用于标识，不影响使用）
+			标准:
+			- 正式应用统一格式: 在 iOS 主屏幕创建 <Label> 网页快捷图标
+			-->
+			<key>PayloadDescription</key>
+			<string>示例模板（v1.0）：配置主屏幕网页快捷图标，当前示例数据为 Google</string>
+
+			<!--
+			[PayloadVersion] 载荷结构版本号（Apple 规范固定为整数 1，请勿修改）
+			-->
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+
+			<!--
+			[Icon] 主屏幕图标（内嵌图片二进制的 Base64 编码）
+			标准（供 AI 联网找图与本地预处理严格遵循）:
+			1. 找图与选用原则（官方优先）:
+			   - 首选直接使用目标网站/应用的官方现成图标，不要擅自魔改或重绘。
+			   - 官方来源优先级:
+			     apple-touch-icon > PWA manifest.json 中最大尺寸 PNG > 官方 App 商店/APK 图标 > 官网高清 Logo / SVG 转 PNG。
+			   - 仅当官方缺失高清图、或官方图标实在不好看时，才提示用户并由用户决定另找替代图。
+			   - 禁止使用低清小图（如 16x16 / 32x32 favicon.ico）、带水印图或模糊截图。
+			2. 尺寸与比例（全站统一规格）:
+			   - 必须是 1:1 正方形。
+			   - 统一优先输出 256x256 px（如原图细节复杂可输出 512x512 px；最低不得低于 180x180 px，
+			     单边不超过 512 px，兼顾 Retina 清晰度与文件体积）。
+			3. 格式与体积:
+			   - 统一输出 PNG（RGB 不透明模式，开启无损压缩 optimize=True），体积尽量控制在 100 KB 以内。
+			4. 背景色与透明通道（区分「官方自带底色」与「透明底 Logo」）:
+			   - 最终图片必须去除 Alpha 透明通道（输出纯不透明 RGB），防止 iOS 将透明区域渲染成纯黑底。
+			   - 情况 A（官方图标本身已是完整不透明方形图）:
+			     * 直接原样等比缩放到目标尺寸即可，不要额外加白边或内边距！
+			   - 情况 B（官方仅提供透明底 Logo 或 SVG）:
+			     * 常规彩色/深色 Logo（如本示例 Google）: 垫纯白背景 #FFFFFF；
+			     * 白色/极浅色 Logo: 垫该品牌官方主题色或深色背景（如 #111111 / 品牌主色）；
+			     * 透明 Logo 居中贴底时，四周统一留 12% ~ 16% 安全内边距
+			       （例如 256x256 画布四周留约 32~40 px），防止主体边缘被系统圆角裁切。
+			5. 圆角处理:
+			   - 严禁提前把图片切成圆角！保持完整直角正方形，由 iOS 自动裁切为统一系统圆角。
+			6. 编码格式:
+			   - 填入最终 PNG 的纯 Base64 字符串（不要带 "data:image/png;base64," 前缀）。
+			-->
+			<key>Icon</key>
+			<data>
+			iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAA170lE
+			QVR42u29+Zdd1ZUm+O19zr1vjDkkheZ5BIEQk5kSbIwhjZ2203YO
+			5ays7F6d1dmZ1d2r6y/I32pVV6+utWrV6uW1OqvKnXaWnZ4HbDC2
+			AYPBgLEAgYSE0IDmmMc33XvO3v3DfRGShTEgK168iDjfkrGkkBTv
+			nru/s7+9zz57k6oiIGC5gsMSBAQCBAQEAgQEBAIEBAQCBAQEAgQE
+			BAIEBAQCBAQEAgQEBAIEBAQCBAQEAgQEBAIEBAQCBAQEAgQEBAIE
+			BAQCBAQEAgQEBAIEBAQCBAQEAgQEBAIEBAQCBAQEAgQEBAIEBAQC
+			BAQEAgQEBAIEBAQCBAQEAgQEBAIEBAQCBAQEAgQEBAIEBAQCBARc
+			e9iwBB8AqoBCoSKAEjGMufLPOOcHL/ihQR0Z8mOjMjYqk2OYmpbK
+			jJ+ZlFod9YamDXVOfQoFPLExbMlHbOKIbAGlkil3cKlIxU7u60NX
+			D3f3cG+/WTVgV69BvnDldxRR8QRSIhAREYjCu3qfoDAk730YPSAC
+			VTCDf9NnNhp+ZEjGx7IfOj0hM9OoVKRSlVpV6zWtV9Goo5GKS9Bo
+			iHPkRcWpCFRJVUGkRAbKTIbAEcUxTMSx1ShHhTzl8pwrUKHA5TKK
+			JRSL3NHJXd3c28/dvdzbx13dV35g75HRIJAhEOBqzV6bhnOFATkn
+			lRmtVqVa0dERvXA2PX3Snz3jL5z3F86uiBlkoICqVxVVD3hVAVRV
+			FAooILNrrgAh+x9ICQQCGGACgZhgiBgwRIYIlH0YmUpd2tlt1mw0
+			a9aZtet43Xq7dj0KRS6UuFxGLv9bCPzOBwkIBHhPtaOKyxWFVGbc
+			0Tfcm2+kRw+nJ49jZIjVe6/qHQBW5dk/qdl/FFcs7vtZa3rnL+k3
+			7FeRcYlh2YDVgDo7zbpNdvvueMfu6PobqX/Fpe8oQtk/EQgQCPDe
+			274IVEBMl8S9ureOueNvpifedBfPYTRTO6N554qGBUhFnapXdapK
+			TAwVJSBzIUS/wQJ6H6utl1kqgRSAgi79TQLUAJZgiCIiQ+RVJpzY
+			3l7T08t9/dq/Kt601W7dbnfspkJxjgrwHsRgDmQIBPhNmxMBQJfp
+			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
+			mzvWbeva0F/omXOPaM4UDgRYToqIwJYZQMM3Xhk++quhg6+PHB1O
+			J8dmJipUZ8sqqk7VS1b31ezZ1paeIesPQKwAZtv0MhFJ3XVEHX25
+			joHyir192+9afcue3q3ZX3HiQWDwcjP9QIDf4hkAKDBWmzg0duyp
+			sy88f+HVkcY4iLM8edPm29X6L9f6yGpgs/FlKTZ1rb1z3U13Dty0
+			u2dLKSrRPExwCgRY5KIIuHwyRd03hqqjw7WxU9Pnjo6demPsrSMT
+			J6OuvHqRVDT1EFiygCipKKl6tPAaGilldU0ENgQCK8SpZAU8nDPw
+			GtV5Z8/mPX3bdnZtXlte2V/sWVXomxv3rbOV/LS860MCAa6MDbwK
+			E10+F/74xOmjEyffnDh1bmZotDY+0hifaEw1yHHeZO3M1auKqFcC
+			EbGqNP3EnGTCB3Adl1xN9kvWWfdEaI6rFABgkCEQkWUypF59Le2O
+			O3pzXb2Fnv64e2Pnmq3dG3b2bF5TWjn3r80KHuJlGfIGAnwgMjSL
+			fuf2yEpaOzJ24tD4W0fGTpycPHN+ZtAZUSdOJRujd7muuGxd9Yr/
+			f59S5oqfXa5ZVJvHFYYMMwPoijvWllfu6tmyq3vLnr5tmzvXXRbq
+			6NzcSgr1gIEAH8ghXLFTevUzSbXialVXG61NnKsMnZg6e3r6/Lnp
+			ixerg9oZUWTgNTtPUNGsMBVZEklnx4JlA5B1jhOzxKFZS8+mBzAu
+			jdtgouwnhuA1nWysiHrXdqxcU16xobx6c+e6lcX+clQs2nzJFopR
+			4beGN8H6AwGuMjxQlSxIuIIPiU+Ha2PD9fGJxtR4fWKiMTWdVmfS
+			2kxSrft6zTdqab3mktQ3GupSl6QqXlLvJYVHs5WX0mxJAkCGbGxs
+			bKwFRzbOcy5v47zN5U2cN/mOuFi0uXJcLttiX767J9/Vne/oy3V3
+			5zqv+NhOPJrXgyiEvIEA14gMzcVSUc1qgw3xFbal0POV4cHK8FB9
+			bKw+MVqbHK9PTqUzU8nMdDJT8Wnq6vVGtQHvyJOKCtgwIYqYIxPH
+			lCvF+bLNF6J8OSr25rp68l1dcbk3172i2DNQ7FtVWPHOovxmPpdo
+			7rZK2OwDAQIC3hshFRAQCBAQEAgQEBAIEBAQCBAQEAgQEBAIEBAQ
+			CBAQEAgQEBAIEBAQCBAQEAgQEBAIEBAQCBAQEAgQEBAIEBAQCBAQ
+			EAgQEBAIEBAQCBAQEAgQEBAIEBAQCBAQEAgQEBAIEBAQCBAQEAgQ
+			EBAIEBAQCBAQEAgQEBAIEBAQCBAQEAgQEBAIEBAQCBAQMA/4/wHu
+			k0z+NeGsagAAAABJRU5ErkJggg==
+			</data>
+		</dict>
+	</array>
+
+	<!--
+	[外层 PayloadDisplayName] 描述文件总名称（显示在 iPhone「设置 -> VPN 与设备管理」列表中）
+	标准:
+	- 正式应用统一格式: <Label> 桌面图标（例如: 电子魅魔 桌面图标），确保设置列表风格整齐统一。
+	- 当前标注为通用模板示例。
+	-->
+	<key>PayloadDisplayName</key>
+	<string>iOS WebClip 模板示例 (Google)</string>
+
+	<!--
+	[外层 PayloadDescription] 描述文件总说明（安装确认页与设置详情页可见）
+	标准:
+	- 正式应用统一格式: iOS WebClip 桌面入口：<Label>（基于模板 v1.0）
+	-->
+	<key>PayloadDescription</key>
+	<string>通用 iOS WebClip 描述文件模板示例（v1.0，当前演示数据为 Google，可照此模板替换制作其他网页应用）</string>
+
+	<!--
+	[外层 PayloadIdentifier] 描述文件总唯一标识符（每个独立文件必须唯一）
+	标准:
+	- 统一格式: local.webclip.<slug>.profile（<slug> 与文件名、内层标识符保持完全一致）
+	- 若两个不同 WebClip 使用相同标识符，后安装的会直接替换前一个描述文件！
+	-->
+	<key>PayloadIdentifier</key>
+	<string>local.webclip.example.profile</string>
+
+	<!--
+	[PayloadOrganization] 发布者/组织名（统一固定填 Personal，保持设置页风格一致）
+	-->
+	<key>PayloadOrganization</key>
+	<string>Personal</string>
+
+	<!--
+	[外层 PayloadType] 顶层类型（固定为 Configuration，请勿修改）
+	-->
+	<key>PayloadType</key>
+	<string>Configuration</string>
+
+	<!--
+	[外层 PayloadUUID] 描述文件总 UUID（每个新文件必须重新生成）
+	标准:
+	- 标准大写 UUID v4，必须与内层 PayloadUUID 不同。
+	-->
+	<key>PayloadUUID</key>
+	<string>65BCF9C7-CA2B-40F3-9407-13AA938B9F4A</string>
+
+	<!--
+	[外层 PayloadVersion] 描述文件结构版本号（Apple 规范固定为整数 1，请勿修改）
+	-->
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>
