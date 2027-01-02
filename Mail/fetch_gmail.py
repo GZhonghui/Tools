@@ -1,21 +1,41 @@
 #!/usr/bin/env python3
-# ========== fetch mails v0.1 ==========
-# 从 Gmail 的服务器下载 1h 内收到的所有邮件
-# 使用 IMAP 协议，无需安装任何第三方依赖
-# 邮箱地址在脚本开头配置，应用密码从 keys/ 下的 txt 文件第一行读取
+# ========== fetch gmail v0.1 ==========
+#
 # 作者：ChatGPT 5.6 Sol
+# 运行环境：Python 3.7 或更高版本，无需安装任何第三方依赖
+#
+# 功能描述：
+# 使用 IMAP 协议下载 Gmail 最近收到的邮件（默认 24 小时内），每封连同附件原样保存为一个 .eml 文件
+# 只读，不会把邮件标为已读，也不会移动或删除服务器上的邮件
+# 只支持 Gmail，其他邮箱请用同目录的 fetch_mail.py
+#
+# 执行方式（没有参数，在任何目录下执行都可以）：
+# python3 Mail/fetch_gmail.py
+#
+# 需要提前准备：
+# 1. 在下面的配置区填写 GMAIL_ADDRESS
+# 2. 生成应用专用密码：https://myaccount.google.com/apppasswords
+#    - 需要先为 Google 帐号开启两步验证
+#    - 修改 Google 帐号的登录密码后，应用专用密码会失效，需要重新生成
+# 3. 新建 Mail/keys/gm.txt，把 16 位应用专用密码写在第一行，中间有没有空格都可以
+#    - 密码等同于登录凭证，而 Git 没有忽略这个文件，注意不要提交
+#
+# 输出：
+# - 默认保存到 Mail/mails/，目录不存在时自动创建
+# - 文件名为 <UTC 时间>_uid-<编号>_<标题>.eml，例如 20261230T061200Z_uid-3_会议提醒.eml
+#   时间是 Gmail 收到邮件的时间，编号是 Gmail 分配的 UID，同一文件夹内不重复
+#   标题中不能用于文件名的字符换成 _，最多保留 80 个字符，没有标题时写作 no-subject
+# - 已有同名文件时保留原文件，不会覆盖
+#
+# 限制：
+# - 每次运行都会登录一次，并重新下载时间范围内的全部邮件，已经保存过的也会再下载一遍
+# - 有一封邮件出错就会停止，后面的不再下载，已经保存的会保留
+# - 中文标题超过约 74 个字时，文件名会超出系统的长度限制，同样会出错停止
+# - 没有设置超时，网络中断时可能会一直等待，可以按 Ctrl-C 结束
+# - 默认和 fetch_mail 保存到同一个目录，但文件名格式不同，两个脚本都用时同一封邮件会存两份
+#
+# 退出码：0 表示成功，没有符合条件的邮件也算；1 表示配置、连接、登录或下载出错
 # ======================================
-
-"""Download recently received messages from Gmail as ``.eml`` files.
-
-Edit the configuration section below, then run::
-
-    python3 game/fetch_mails.py
-
-Only Python's standard library is used.  Gmail's IMAP ``SINCE`` search works at
-day granularity, so each result is additionally filtered by its IMAP
-``INTERNALDATE`` to enforce the configured one-hour window exactly.
-"""
 
 from __future__ import annotations
 
@@ -31,19 +51,21 @@ from pathlib import Path
 from typing import Sequence
 
 
-# =========================== Configuration ============================
-# Gmail address and the file holding a 16-character app password on its
-# first line.  Spaces in the app password are ignored, so it may be pasted in
-# the grouped form shown by Google.  Do not use the normal password of the
-# Google account here.
+# ============================== 配置区 ===============================
+# 完整的 Gmail 地址，必填
 GMAIL_ADDRESS = ""
+# 应用专用密码文件，只读取第一行；不要填写 Google 帐号的登录密码
 GMAIL_APP_PASSWORD_PATH = Path(__file__).resolve().parent / "keys" / "gm.txt"
 
+# Gmail 的 IMAP 服务器，不用修改
 IMAP_HOST = "imap.gmail.com"
 IMAP_PORT = 993
+# 要下载的文件夹，INBOX 是收件箱，也可以填写 Gmail 的标签
+# 名称中有空格时要再加一层双引号，例如 '"my label"'；不能直接写中文名称
 MAILBOX = "INBOX"
+# 下载最近多长时间内收到的邮件，例如 3 天写作 timedelta(days=3)
 LOOKBACK = timedelta(hours=24)
-# 邮件下载到脚本所在目录的 ./mails/
+# 邮件的保存目录，默认是脚本所在目录下的 mails/
 OUTPUT_DIR = Path(__file__).resolve().parent / "mails"
 # =====================================================================
 
@@ -59,14 +81,14 @@ _PLACEHOLDER_VALUES = {
 
 
 class FetchError(RuntimeError):
-    """Raised when Gmail returns an incomplete or unsuccessful response."""
+    """Gmail 返回了失败或不完整的响应。"""
 
 
 def _read_app_password() -> str:
-    """Return the first line of the app password file."""
+    """读取应用专用密码文件的第一行。"""
     path = GMAIL_APP_PASSWORD_PATH.expanduser()
     try:
-        # utf-8-sig tolerates the BOM that Windows editors may add.
+        # Windows 上的编辑器可能会在文件开头加上 BOM，utf-8-sig 会自动去掉
         text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         raise ValueError(f"未找到应用密码文件：{path}") from None
@@ -78,7 +100,7 @@ def _read_app_password() -> str:
 
 
 def _validate_config() -> str:
-    """Validate user-editable settings and return the normalized password."""
+    """检查配置，返回去掉空格后的应用专用密码。"""
     address = GMAIL_ADDRESS.strip()
     password = "".join(_read_app_password().split())
     password_path = GMAIL_APP_PASSWORD_PATH.expanduser()
@@ -106,7 +128,7 @@ def _require_ok(status: str, data: Sequence[object], operation: str) -> None:
 
 
 def _extract_internaldate(fetch_data: Sequence[object]) -> datetime:
-    """Extract an aware INTERNALDATE from a FETCH response."""
+    """从 FETCH 响应中取出 Gmail 收到邮件的时间，返回值带时区。"""
     metadata_parts: list[bytes] = []
 
     for item in fetch_data:
@@ -131,7 +153,7 @@ def _extract_internaldate(fetch_data: Sequence[object]) -> datetime:
 
 
 def _extract_raw_message(fetch_data: Sequence[object]) -> bytes:
-    """Extract the raw RFC 822 message from a FETCH response."""
+    """从 FETCH 响应中取出邮件原文。"""
     for item in fetch_data:
         if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
             return item[1]
@@ -163,7 +185,7 @@ def _destination(uid: bytes, received_at: datetime, raw_message: bytes) -> Path:
 
 
 def _save_message(path: Path, raw_message: bytes) -> bool:
-    """Save without overwriting; return False when the message already exists."""
+    """保存邮件，不覆盖已有文件；文件已存在时返回 False。"""
     try:
         with path.open("xb") as output:
             output.write(raw_message)
@@ -171,7 +193,7 @@ def _save_message(path: Path, raw_message: bytes) -> bool:
     except FileExistsError:
         return False
     except BaseException:
-        # Do not leave a partial email behind if writing was interrupted.
+        # 写入中断时，删除残缺的文件
         try:
             path.unlink()
         except OSError:
@@ -181,7 +203,7 @@ def _save_message(path: Path, raw_message: bytes) -> bool:
 
 
 def fetch_recent_mails(now: datetime | None = None) -> tuple[int, int]:
-    """Download recent messages and return ``(downloaded, already_present)``."""
+    """下载最近收到的邮件，返回（新下载的封数，已存在的封数）。"""
     password = _validate_config()
     current_time = now or datetime.now(timezone.utc)
     if current_time.tzinfo is None:
@@ -204,9 +226,8 @@ def fetch_recent_mails(now: datetime | None = None) -> tuple[int, int]:
         status, data = connection.select(MAILBOX, readonly=True)
         _require_ok(status, data, f"打开邮箱 {MAILBOX}")
 
-        # IMAP dates contain no time zone or time component.  Start one calendar
-        # day earlier so Gmail's server-side date interpretation cannot omit a
-        # message around midnight; the exact UTC window is enforced below.
+        # IMAP 只能按日期搜索，不包含时间和时区，所以多往前查一天，避免漏掉零点前后的邮件
+        # 多查到的邮件会在下面按收到时间精确筛掉
         since_date = (threshold - timedelta(days=1)).strftime("%d-%b-%Y")
         status, data = connection.uid("search", None, "SINCE", since_date)
         _require_ok(status, data, "搜索邮件")
@@ -221,7 +242,7 @@ def fetch_recent_mails(now: datetime | None = None) -> tuple[int, int]:
             if received_utc < threshold or received_utc > current_time:
                 continue
 
-            # Fetch the potentially large body only after the exact time check.
+            # 时间符合才下载正文，避免白白下载大附件；BODY.PEEK 不会把邮件标为已读
             status, message_data = connection.uid("fetch", uid, "(BODY.PEEK[])")
             _require_ok(status, message_data, f"下载 UID {uid_text}")
             raw_message = _extract_raw_message(message_data)

@@ -58,7 +58,7 @@ TG_SEND_SCRIPT = Path.home() / "codes/Tools/Chat/tg_send.sh"  # 相对于当前�
 # 邮件渠道（"email"）配置（直接调用外部邮件脚本，仅传入收件人、标题、正文与可选截图；
 # 发信凭据由外部脚本自行管理，本脚本不读取也不检查密钥文件）：
 MAIL_SEND_SCRIPT = Path.home() / "codes/Tools/Mail/send_mail.py"  # 支持 .py、.sh 或可执行文件。
-MAIL_TO = []  # 收件邮箱列表（或单个邮箱字符串）；留空时由邮件脚本使用其默认收件地址（default_to）。
+MAIL_TO = []  # 收件邮箱列表（或单个邮箱字符串）；留空时由邮件脚本使用其默认收件地址（send_default_to）。
 MAIL_SUBJECT = "微信消息提醒"  # 邮件标题（非空单行字符串）。
 
 # 以下两个矩形参数专为 1024×768 桌面分辨率、微信窗口最大化状态校准，

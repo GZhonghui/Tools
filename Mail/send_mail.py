@@ -1,5 +1,22 @@
 #!/usr/bin/env python3
-"""使用同目录 config.json 中的 SMTP 帐号发送邮件。"""
+"""通过 SMTP 发送纯文本或 HTML 邮件，支持内嵌图片和附件；Python 3.7+，仅使用标准库。
+
+用法（可从任意目录执行，更多例子见 send_mail.md）：
+    python3 Mail/send_mail.py --to recipient@example.com --subject 会议提醒 --body 周五下午三点见。
+
+配置：读取本脚本同目录的 config.json，与 fetch_mail 共用，模板见 config.example.json。
+username、password 和 smtp_host 必填，其余省略时使用默认值；imap_* 和 fetch_* 只用于拉取，发信时会忽略。
+    username         完整的邮箱地址，同时用作发件人
+    password         应用专用密码或授权码，不是网页登录密码
+    smtp_host        发信服务器，例如 smtp.gmail.com、smtp.qq.com；收信服务器是另一台，填在 imap_host 中
+    smtp_security    ssl（默认）或 starttls
+    smtp_port        默认 465；使用 starttls 时默认 587
+    send_default_to  没有传入 --to 时的收件人，可以是一个邮箱地址，也可以是地址列表；默认没有
+
+限制：只支持密码或授权码登录，不支持 OAuth2。
+退出码 0：服务器已接受发给所有收件人的邮件；非 0：参数、配置、连接或登录出错，或有收件人被拒收。
+修改本脚本时，需要同步修改 send_mail.go。
+"""
 
 import argparse
 import json
@@ -15,14 +32,15 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from pathlib import Path
 
-SCRIPT_VERSION = "0.2.0"
+SCRIPT_VERSION = "0.3.0"
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"send_mail.py v{SCRIPT_VERSION}")
     parser.add_argument("--to", action="append", default=[],
-                        help="收件邮箱，可重复；省略时使用 config.json 中的 default_to")
+                        help="收件邮箱，可重复；省略时使用 config.json 中的 send_default_to")
     parser.add_argument("--subject", required=True, help="邮件标题")
     parser.add_argument("--body", help="纯文本正文，也可用作 HTML 邮件的备用正文")
     parser.add_argument("--html-file", type=Path, help="UTF-8 编码的 HTML 正文文件")
@@ -52,33 +70,37 @@ def load_config():
     config = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError("config.json 须为 JSON 对象")
-    for key in ("host", "security", "username", "password"):
+    for key in ("username", "password", "smtp_host"):
         if not isinstance(config.get(key), str) or not config[key]:
-            raise ValueError(f"config.json 中的 {key} 须为非空字符串")
-    if has_control(config["host"]) or config["host"].strip() != config["host"]:
-        raise ValueError("host 须为 SMTP 主机名")
-    port = config.get("port")
-    if type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError("port 须为 1 到 65535 之间的整数")
-    if config["security"] not in ("ssl", "starttls"):
-        raise ValueError("security 须为 ssl 或 starttls")
+            raise ValueError(f"请在 config.json 中填写 {key}，格式见 config.example.json")
+    if has_control(config["smtp_host"]) or config["smtp_host"].strip() != config["smtp_host"]:
+        raise ValueError("config.json 中的 smtp_host 须为 SMTP 主机名")
+    # 可选设置省略、为 null 或为空字符串时都使用默认值。
+    if config.get("smtp_security") in (None, ""):
+        config["smtp_security"] = "ssl"
+    if config["smtp_security"] not in ("ssl", "starttls"):
+        raise ValueError("config.json 中的 smtp_security 须为 ssl 或 starttls")
+    if config.get("smtp_port") is None:
+        config["smtp_port"] = 465 if config["smtp_security"] == "ssl" else 587
+    if type(config["smtp_port"]) is not int or not 1 <= config["smtp_port"] <= 65535:
+        raise ValueError("config.json 中的 smtp_port 须为 1 到 65535 之间的整数")
     validate_mailbox(config["username"], "username")
-    raw_default_to = config.get("default_to")
+    raw_default_to = config.get("send_default_to")
     if raw_default_to is None or raw_default_to == "":
         default_to = []
     elif isinstance(raw_default_to, str):
-        validate_mailbox(raw_default_to, "default_to")
+        validate_mailbox(raw_default_to, "send_default_to")
         default_to = [raw_default_to]
     elif isinstance(raw_default_to, list):
         default_to = []
         for item in raw_default_to:
             if not isinstance(item, str):
-                raise ValueError("config.json 中的 default_to 须为邮箱字符串或邮箱列表")
-            validate_mailbox(item, "default_to")
+                raise ValueError("config.json 中的 send_default_to 须为邮箱字符串或邮箱列表")
+            validate_mailbox(item, "send_default_to")
             default_to.append(item)
     else:
-        raise ValueError("config.json 中的 default_to 须为邮箱字符串或邮箱列表")
-    config["default_to"] = default_to
+        raise ValueError("config.json 中的 send_default_to 须为邮箱字符串或邮箱列表")
+    config["send_default_to"] = default_to
     return config
 
 
@@ -94,7 +116,7 @@ def media_type(path):
 def build_message(args, sender, recipients=None):
     recipients = list(args.to if recipients is None else recipients)
     if not recipients:
-        raise ValueError("请通过 --to 指定收件邮箱，或在 config.json 中配置 default_to")
+        raise ValueError("请通过 --to 指定收件邮箱，或在 config.json 中填写 send_default_to")
     for recipient in recipients:
         validate_mailbox(recipient, "--to")
     if not args.subject.strip() or has_control(args.subject):
@@ -142,13 +164,13 @@ def build_message(args, sender, recipients=None):
 
 def send(config, msg, recipients):
     context = ssl.create_default_context()
-    host, port = config["host"], config["port"]
-    if config["security"] == "ssl":
+    host, port = config["smtp_host"], config["smtp_port"]
+    if config["smtp_security"] == "ssl":
         smtp = smtplib.SMTP_SSL(host, port, timeout=30, context=context)
     else:
         smtp = smtplib.SMTP(host, port, timeout=30)
     try:
-        if config["security"] == "starttls":
+        if config["smtp_security"] == "starttls":
             smtp.starttls(context=context)
         try:
             smtp.login(config["username"], config["password"])
@@ -171,7 +193,7 @@ def main():
     print(f"send_mail.py v{SCRIPT_VERSION}", flush=True)
     try:
         config = load_config()
-        recipients = args.to or config["default_to"]
+        recipients = args.to or config["send_default_to"]
         msg = build_message(args, config["username"], recipients)
         send(config, msg, recipients)
     except smtplib.SMTPRecipientsRefused as exc:

@@ -6,6 +6,9 @@ weixin_unread.env
 # Local SMTP credentials
 /Mail/config.json
 
+# Downloaded mails
+/Mail/mails/
+
 # Logs
 logs
 *.log

@@ -1,4 +1,25 @@
-// Send mail using the SMTP settings in config.json.
+// 通过 SMTP 发送纯文本或 HTML 邮件，支持内嵌图片和附件；Go 1.18+，仅使用标准库。
+//
+// 用法（可从任意目录执行，更多例子和编译方法见 send_mail.md）：
+//
+//	go run Mail/send_mail.go --to recipient@example.com --subject 会议提醒 --body 周五下午三点见。
+//
+// 配置：读取可执行文件同目录的 config.json，没有时读取本源文件同目录的。与 fetch_mail 共用，模板见 config.example.json。
+// username、password 和 smtp_host 必填，其余省略时使用默认值；imap_* 和 fetch_* 只用于拉取，发信时会忽略。
+//
+//	username         完整的邮箱地址，同时用作发件人
+//	password         应用专用密码或授权码，不是网页登录密码
+//	smtp_host        发信服务器，例如 smtp.gmail.com、smtp.qq.com；收信服务器是另一台，填在 imap_host 中
+//	smtp_security    ssl（默认）或 starttls
+//	smtp_port        默认 465；使用 starttls 时默认 587
+//	send_default_to  没有传入 --to 时的收件人，可以是一个邮箱地址，也可以是地址列表；默认没有
+//
+// 限制：
+//   - 当前版本还没有用真实邮箱测试过，只在本地模拟服务器上测试过；send_mail.py 已用真实邮箱测试过。
+//   - 只支持密码或授权码登录，不支持 OAuth2。
+//
+// 退出码 0：服务器已接受发给所有收件人的邮件；非 0：参数、配置、连接或登录出错，或有收件人被拒收。
+// 修改本程序时，需要同步修改 send_mail.py。
 package main
 
 import (
@@ -27,7 +48,7 @@ import (
 	"unicode/utf8"
 )
 
-const scriptVersion = "0.2.0"
+const scriptVersion = "0.3.0"
 
 type defaultRecipients []string
 
@@ -51,13 +72,16 @@ func (d *defaultRecipients) UnmarshalJSON(data []byte) error {
 		*d = list
 		return nil
 	}
-	return errors.New("default_to 须为邮箱字符串或邮箱列表")
+	return errors.New("send_default_to 须为邮箱字符串或邮箱列表")
 }
 
 type config struct {
-	Host, Security, Username, Password string
-	Port                               int
-	DefaultTo                          defaultRecipients `json:"default_to"`
+	Username     string            `json:"username"`
+	Password     string            `json:"password"`
+	SMTPHost     string            `json:"smtp_host"`
+	SMTPPort     *int              `json:"smtp_port"`
+	SMTPSecurity string            `json:"smtp_security"`
+	DefaultTo    defaultRecipients `json:"send_default_to"`
 }
 
 func mailbox(s string) bool {
@@ -94,17 +118,32 @@ func loadConfig() (config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("%s 格式错误: %w", path, err)
 	}
-	if cfg.Host == "" || strings.TrimSpace(cfg.Host) != cfg.Host ||
-		strings.IndexFunc(cfg.Host, unicode.IsControl) >= 0 || cfg.Port < 1 || cfg.Port > 65535 ||
-		!mailbox(cfg.Username) || cfg.Password == "" {
-		return cfg, fmt.Errorf("请检查 %s 中的 host、port、username (完整邮箱地址) 和 password", path)
+	for _, field := range [][2]string{{"username", cfg.Username}, {"password", cfg.Password}, {"smtp_host", cfg.SMTPHost}} {
+		if field[1] == "" {
+			return cfg, fmt.Errorf("请在 %s 中填写 %s，格式见 config.example.json", path, field[0])
+		}
 	}
-	if cfg.Security != "ssl" && cfg.Security != "starttls" {
-		return cfg, errors.New("security 应为 ssl 或 starttls")
+	// 可选设置省略、为 null 或为空字符串时都使用默认值。
+	if cfg.SMTPSecurity == "" {
+		cfg.SMTPSecurity = "ssl"
+	}
+	if cfg.SMTPSecurity != "ssl" && cfg.SMTPSecurity != "starttls" {
+		return cfg, errors.New("config.json 中的 smtp_security 须为 ssl 或 starttls")
+	}
+	if cfg.SMTPPort == nil {
+		port := 465
+		if cfg.SMTPSecurity == "starttls" {
+			port = 587
+		}
+		cfg.SMTPPort = &port
+	}
+	if strings.TrimSpace(cfg.SMTPHost) != cfg.SMTPHost || strings.IndexFunc(cfg.SMTPHost, unicode.IsControl) >= 0 ||
+		*cfg.SMTPPort < 1 || *cfg.SMTPPort > 65535 || !mailbox(cfg.Username) {
+		return cfg, fmt.Errorf("请检查 %s 中的 username (完整邮箱地址)、smtp_host 和 smtp_port", path)
 	}
 	for _, recipient := range cfg.DefaultTo {
 		if !mailbox(recipient) {
-			return cfg, fmt.Errorf("请检查 %s 中的 default_to (需要完整邮箱地址)", path)
+			return cfg, fmt.Errorf("请检查 %s 中的 send_default_to (需要完整邮箱地址)", path)
 		}
 	}
 	return cfg, nil
@@ -127,7 +166,7 @@ type options struct {
 func parseOptions() (options, error) {
 	var o options
 	flag.BoolVar(&o.showVersion, "version", false, "显示版本号并退出")
-	flag.Var(&o.to, "to", "收件人邮箱，可重复传入；省略时使用 config.json 中的 default_to")
+	flag.Var(&o.to, "to", "收件人邮箱，可重复传入；省略时使用 config.json 中的 send_default_to")
 	flag.StringVar(&o.subject, "subject", "", "邮件标题（必填）")
 	flag.StringVar(&o.body, "body", "", "纯文本正文")
 	flag.StringVar(&o.htmlFile, "html-file", "", "UTF-8 编码的 HTML 正文文件")
@@ -370,7 +409,7 @@ func authenticate(c *smtp.Client, cfg config) error {
 	var auth smtp.Auth
 	for _, method := range strings.Fields(strings.ToUpper(methods)) {
 		if method == "PLAIN" {
-			auth = smtp.PlainAuth("", cfg.Username, cfg.Password, cfg.Host)
+			auth = smtp.PlainAuth("", cfg.Username, cfg.Password, cfg.SMTPHost)
 			break
 		}
 		if method == "LOGIN" {
@@ -387,12 +426,12 @@ func authenticate(c *smtp.Client, cfg config) error {
 }
 
 func send(cfg config, recipients []string, message []byte) error {
-	tlsConfig := &tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12}
-	address := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+	tlsConfig := &tls.Config{ServerName: cfg.SMTPHost, MinVersion: tls.VersionTLS12}
+	address := net.JoinHostPort(cfg.SMTPHost, strconv.Itoa(*cfg.SMTPPort))
 	dialer := &net.Dialer{Timeout: 30 * time.Second}
 	var conn net.Conn
 	var err error
-	if cfg.Security == "ssl" {
+	if cfg.SMTPSecurity == "ssl" {
 		conn, err = tls.DialWithDialer(dialer, "tcp", address, tlsConfig)
 	} else {
 		conn, err = dialer.Dial("tcp", address)
@@ -404,11 +443,11 @@ func send(cfg config, recipients []string, message []byte) error {
 	if err = conn.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
 		return err
 	}
-	c, err := smtp.NewClient(conn, cfg.Host)
+	c, err := smtp.NewClient(conn, cfg.SMTPHost)
 	if err != nil {
 		return err
 	}
-	if cfg.Security == "starttls" {
+	if cfg.SMTPSecurity == "starttls" {
 		if err = c.StartTLS(tlsConfig); err != nil {
 			return fmt.Errorf("STARTTLS: %w", err)
 		}
@@ -464,7 +503,7 @@ func run() error {
 	}
 	if len(opts.to) == 0 {
 		if len(cfg.DefaultTo) == 0 {
-			return errors.New("请通过 --to 指定收件邮箱，或在 config.json 中配置 default_to")
+			return errors.New("请通过 --to 指定收件邮箱，或在 config.json 中填写 send_default_to")
 		}
 		opts.to = values(cfg.DefaultTo)
 	}
