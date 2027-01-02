@@ -36,6 +36,8 @@
 # - Ephemeral：不勾选（离线后不自动清除设备）
 # - Tags：不选
 # - Expiration：最长 90 天，过期后重新生成，替换 key 文件
+#   key 过期不影响已经登录的设备，只是不能再用它登录
+#   登录状态有自己的有效期，默认 180 天，从登录时算起，和 key 无关
 # - 存放位置：$HOME/.zh/keys/tailscale-login.key（文件里只放 key 这一行）
 #
 # 注意：
